@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=64"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,6 +7,8 @@ name = "larkx"
 version = "2.1.0"
 description = "飞书网页版消息通道 + 本地 coding agent 接入"
 requires-python = ">=3.9"
+license = "PolyForm-Noncommercial-1.0.0"
+license-files = ["LICENSE"]
 dependencies = [
     "loguru==0.7.3",
     "requests==2.31.0",

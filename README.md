@@ -106,9 +106,13 @@ ps: 请加群，人满或者过期 issue | wx 提醒 | qq提醒
 | <img width="280" alt="group1" src="https://cvcat.site/assets/group1.jpg" /> | <img width="280" alt="group2" src="https://cvcat.site/assets/group2.jpg" /> | <img width="280" alt="group3" src="https://cvcat.site/assets/group3.jpg" /> | <img width="280" alt="group3" src="https://cvcat.site/assets/group4.jpg" /> |
 
 <details>
-<summary>免责声明</summary>
+<summary>许可协议与免责声明</summary>
 
 <br>
+
+本项目采用 [PolyForm Noncommercial 1.0.0](LICENSE) 许可：仅限个人及非商业用途使用、修改与跨语言移植，**严禁任何商业用途**。使用或移植请保留以下署名声明：
+
+Required Notice: Copyright 2026 cv-cat (https://github.com/cv-cat/LarkAgentX)
 
 - 仅供学习和研究使用，不得用于商业或违法用途。
 - 通过飞书网页版的内部协议工作，不是官方接口。请遵守飞书 / Lark 的服务条款和当地法律。

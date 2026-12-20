@@ -104,9 +104,13 @@ If you are interested in crawlers and AI agents, you are welcome to join the gro
 | <img width="280" alt="group1" src="https://cvcat.site/assets/group1.jpg" /> | <img width="280" alt="group2" src="https://cvcat.site/assets/group2.jpg" /> | <img width="280" alt="group3" src="https://cvcat.site/assets/group3.jpg" /> | <img width="280" alt="group4" src="https://cvcat.site/assets/group4.jpg" /> |
 
 <details>
-<summary>Disclaimer</summary>
+<summary>License & Disclaimer</summary>
 
 <br>
+
+This project is licensed under [PolyForm Noncommercial 1.0.0](LICENSE): free for personal and noncommercial use, modification, and porting only; **commercial use is strictly prohibited**. Please retain the following notice:
+
+Required Notice: Copyright 2026 cv-cat (https://github.com/cv-cat/LarkAgentX)
 
 - For learning and research only. Not for commercial or unlawful use.
 - Works through the internal protocol of the Feishu web client, not an official API. Follow the Feishu / Lark terms and your local laws.
