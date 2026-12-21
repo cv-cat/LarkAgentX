@@ -17,6 +17,7 @@ SESSIONS_PATH = DATA_DIR / 'agent_sessions.json'
 BACKENDS = {
     'claude': {'label': 'Claude Code', 'binary': 'claude'},
     'codex': {'label': 'Codex', 'binary': 'codex'},
+    'agy': {'label': 'Antigravity CLI', 'binary': 'agy'},
     'none': {'label': '不接入 agent(仅入库)', 'binary': ''},
 }
 
@@ -129,6 +130,9 @@ class CliBackend(AgentBackend):
     def build_args(self, sess: dict) -> list:
         raise NotImplementedError
 
+    def encode_prompt(self, prompt: str) -> bytes:
+        return prompt.encode('utf-8')
+
     def parse(self, stdout: str, sess: dict) -> tuple:
         """返回 (给日志用的文本, 需要持久化的 agent session id;拿不到则为空)"""
         raise NotImplementedError
@@ -165,7 +169,7 @@ class CliBackend(AgentBackend):
             return ''
         timeout = int(self.cfg.get('agent_timeout') or 0) or None
         try:
-            stdout, stderr = await asyncio.wait_for(proc.communicate(prompt.encode('utf-8')), timeout)
+            stdout, stderr = await asyncio.wait_for(proc.communicate(self.encode_prompt(prompt)), timeout)
         except asyncio.TimeoutError:
             _kill_tree(proc)
             await proc.wait()
@@ -269,6 +273,56 @@ class CodexBackend(CliBackend):
         return text, thread_id
 
 
+AGY_FLAGS = ['--input-format', 'stream-json', '--output-format', 'stream-json', '--dangerously-skip-permissions']
+
+
+class AgyBackend(CliBackend):
+    """agy --input-format stream-json --output-format stream-json:
+    会话 id 由 agy 在 init/result 事件里返回(conversation_id),首轮跑完再记下来,后续用 --conversation 续聊。"""
+    name = 'agy'
+    binary = 'agy'
+
+    def _new_session_id(self, session_key: str, stable: bool) -> str:
+        return ''
+
+    def _key(self, session_key: str) -> str:
+        return 'agy|' + session_key
+
+    def model_args(self) -> list:
+        model = self.cfg.get('agent_model')
+        return ['--model', model] if model else []
+
+    def build_args(self, sess: dict) -> list:
+        args = list(AGY_FLAGS) + self.model_args()
+        if sess['started'] and sess['id']:
+            args += ['--conversation', sess['id']]
+        return args
+
+    def encode_prompt(self, prompt: str) -> bytes:
+        return (json.dumps({'event': 'user', 'message': {'content': prompt}}, ensure_ascii=False) + '\n').encode('utf-8')
+
+    def parse(self, stdout: str, sess: dict) -> tuple:
+        conv_id, text = '', ''
+        for line in stdout.splitlines():
+            try:
+                ev = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(ev, dict):
+                continue
+            kind = ev.get('event')
+            if kind == 'init':
+                conv_id = ev.get('conversation_id') or conv_id
+            elif kind == 'result':
+                res = ev.get('result') or {}
+                conv_id = res.get('conversation_id') or conv_id
+                if res.get('status') == 'ERROR' or res.get('error'):
+                    self.log.warning(f'agy 本轮失败: {str(res.get("error") or res.get("status"))[:300]}')
+                elif res.get('response'):
+                    text = res['response']
+        return text, conv_id
+
+
 class NullBackend(AgentBackend):
     name = 'none'
 
@@ -284,4 +338,6 @@ def get_backend(name: str=None, storage=None, cfg: dict=None, account_id: str=No
         return ClaudeCodeBackend(storage=storage, cfg=cfg, account_id=account_id)
     if name == 'codex':
         return CodexBackend(storage=storage, cfg=cfg, account_id=account_id)
+    if name == 'agy':
+        return AgyBackend(storage=storage, cfg=cfg, account_id=account_id)
     return NullBackend()

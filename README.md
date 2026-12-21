@@ -16,7 +16,7 @@
 
 </div>
 
-LarkAgentX 让你的飞书账号直连本地的 coding agent。扫码登录后，收到的消息交给本机的 Claude Code 或 Codex 处理，回复以你的账号发出。无需配置飞书机器人，飞书和 Lark 都支持。
+LarkAgentX 让你的飞书账号直连本地的 coding agent。扫码登录后，收到的消息交给本机的 Claude Code、Codex 或 Antigravity CLI (`agy`) 处理，回复以你的账号发出。无需配置飞书机器人，飞书和 Lark 都支持。
 
 > 飞书协议来自 [OpenFeiShuApis](https://github.com/cv-cat/OpenFeiShuApis)。
 
@@ -41,7 +41,7 @@ pip install -e .
 lark web            # 打开 http://127.0.0.1:8765 ，扫码添加账号
 ```
 
-本机需要装好 Claude Code 或 Codex。扫码用飞书 App 里的「扫一扫」。
+本机需要装好 Claude Code、Codex 或 Antigravity CLI (`agy`)。扫码用飞书 App 里的「扫一扫」。
 
 ## 控制台
 
@@ -55,7 +55,7 @@ lark web            # 打开 http://127.0.0.1:8765 ，扫码添加账号
 <img src="static/resource/mascot/laptop.webp" alt="吉祥物盘腿坐着敲电脑" width="150" align="right">
 
 - **不用建机器人。** 直接用你自己的飞书账号收发消息。
-- **接本地的 agent。** Claude Code 或 Codex 都行，每个会话有自己的上下文。
+- **接本地的 agent。** Claude Code、Codex 或 Antigravity CLI (`agy`) 都行，每个会话有自己的上下文。
 - **多账号。** 飞书和 Lark 账号可以同时在线，同一个账号只会运行一处。
 - **数据在本地。** 登录凭证和消息都存在 `~/.larkx/`。
 
