@@ -1,5 +1,6 @@
 import gzip
 import json
+import re
 import zlib
 
 from protobuf_to_dict import protobuf_to_dict
@@ -65,12 +66,12 @@ def extract_rich_text(rich_text_dict):
 
     富文本有两种布局: 老的扁平式(叶子直接挂在 elementIds 下)和树形(DOCS(22) 下挂段落 P、列表 UL/OL/LI、
     引用、代码块等块级元素,文字在叶子里),都按 childIds 递归。块级元素之间补换行,列表项补「- 」或「n. 」,
-    代码块取代码内容,链接取地址(自定义文字的链接写成「文字(地址)」)。解码失败的元素用占位符。
+    代码块取代码内容,链接取地址(自定义文字的链接写成「文字(地址)」),表情写成「[名字]」。解码失败的元素用占位符。
     """
     TAG_PLACEHOLDERS = {2: '[图片]', 10: '[表情]', 18: '[视频]', 22: '[文档]'}
     TEXT_TAGS = (1, 7, 8, 9, 17, 23, 24, 25, 44, 45, 46)
     BLOCK_TAGS = (3, 26, 27, 28, 29, 31, 37, 23, 24, 25, 44, 45, 46)
-    AT, LINK, OL, LI, CODE, CODE_V2, PARA = 5, 6, 27, 28, 31, 37, 3
+    AT, LINK, EMOTION, OL, LI, CODE, CODE_V2, PARA = 5, 6, 10, 27, 28, 31, 37, 3
     text = ''
     try:
         E = _lark_all().entities.RichTextElement
@@ -93,6 +94,12 @@ def extract_rich_text(rich_text_dict):
                         text += f'{ap.content}({href})'
                     else:
                         text += href
+                elif tag == EMOTION:
+                    # key 有 Lark_Emoji_Cry_0 和 ClownFace 两种写法,取出名字
+                    key = E.EmotionProperty.FromString(prop).key
+                    m = re.fullmatch(r'Lark_Emoji_(.+)_\d+', key)
+                    name = m.group(1) if m else key
+                    text += f'[{name}]' if name else TAG_PLACEHOLDERS[EMOTION]
                 elif tag == CODE:
                     text += E.CodeBlockProperty.FromString(prop).content
                 elif tag == CODE_V2:
