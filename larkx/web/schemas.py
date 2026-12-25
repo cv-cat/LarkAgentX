@@ -36,6 +36,7 @@ class TriggersIn(BaseModel):
     group_at_only: bool = False
     dm_enabled: bool = True              # 别人私聊我时是否处理
     self_chat_enabled: bool = False      # 「和自己的会话」里亲手发的是否处理
+    outgoing_enabled: bool = False
 
 
 class SettingsIn(BaseModel):

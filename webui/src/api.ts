@@ -91,6 +91,7 @@ export interface Triggers {
   group_at_only: boolean
   dm_enabled: boolean
   self_chat_enabled: boolean
+  outgoing_enabled: boolean
 }
 
 export interface Settings {

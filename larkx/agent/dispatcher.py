@@ -106,20 +106,31 @@ class AgentDispatcher:
             return str(msg.get('chat_id'))
         return f"{msg.get('chat_id')}:{msg.get('anchor') or ''}"
 
-    def should_handle(self, msg: dict, my_user_id: str, self_chat: bool=False) -> bool:
-        return self.check(msg, my_user_id, self_chat) == 'ok'
+    def matches_prefix(self, msg: dict, outgoing: bool=False) -> bool:
+        t = self.cfg.get('triggers') or {}
+        prefix = t.get('prefix') or ''
+        content = (msg.get('content') or '').strip()
+        if not content.startswith(prefix):
+            return False
+        if not outgoing:
+            return True
+        return bool(t.get('outgoing_enabled') is True and prefix.strip() and content[len(prefix):].strip()
+                    and msg.get('chat_type') in (1, 2, 3))
 
-    def check(self, msg: dict, my_user_id: str, self_chat: bool=False) -> str:
-        """'ok' 交给 agent;'denied' 本该触发但发送者不在「只处理这些发送者」名单里;其他情况返回 'skip'。
-        self_chat: 用户在「和自己的会话」里亲手发的,这是他自己开的入口,不看会话类型和名单,只看前缀/关键词/排除。"""
-        if str(msg.get('from_id')) == str(my_user_id) and not self_chat:
+    def should_handle(self, msg: dict, my_user_id: str, self_chat: bool=False, outgoing: bool=False) -> bool:
+        return self.check(msg, my_user_id, self_chat, outgoing) == 'ok'
+
+    def check(self, msg: dict, my_user_id: str, self_chat: bool=False, outgoing: bool=False) -> str:
+        """本人消息只接受监听确认的手动输入。自聊跳过类型和白名单,外发只跳过群聊 @ 限制。"""
+        own = str(msg.get('from_id')) == str(my_user_id)
+        if own and not (self_chat or outgoing):
             return 'skip'
         t = self.cfg.get('triggers') or {}
         content = (msg.get('content') or '').strip()
         chat_id = str(msg.get('chat_id'))
         sender_id = str(msg.get('from_id'))
         type_name = {1: 'p2p', 2: 'group', 3: 'topic_group'}.get(msg.get('chat_type'), '')
-        if t.get('prefix') and (not content.startswith(t['prefix'])):
+        if not self.matches_prefix(msg, outgoing=own and not self_chat):
             return 'skip'
         if type_name == 'p2p' and not self_chat and t.get('dm_enabled', True) is False:
             return 'skip'
@@ -138,21 +149,21 @@ class AgentDispatcher:
         keywords = t.get('keywords') or []
         if keywords and (not any((kw in content for kw in keywords))):
             return 'skip'
-        if t.get('group_at_only') and type_name in ('group', 'topic_group') and (not msg.get('at_me')):
+        if not own and t.get('group_at_only') and type_name in ('group', 'topic_group') and (not msg.get('at_me')):
             return 'skip'
         senders = [str(x) for x in t.get('include_senders') or []]
         if senders and sender_id not in senders and not self_chat:
-            return 'denied'
+            return 'skip' if own else 'denied'
         return 'ok'
 
-    async def submit(self, msg: dict, chat_name: str='', sender_name: str='', my_user_id: str='', self_chat: bool=False):
+    async def submit(self, msg: dict, chat_name: str='', sender_name: str='', my_user_id: str='', self_chat: bool=False, outgoing: bool=False):
         is_owner = str(msg.get('from_id')) == str(my_user_id)
         cmd, remainder = self._parse_command(msg.get('content') or '')
         if cmd and is_owner and (remainder == '' or self_chat):
             # 你本人在任何会话里发的 /stop、/clear 都管用;带后续内容的写法只在「和自己的会话」里认
             await self._run_command(cmd, remainder, msg, chat_name, sender_name)
             return
-        verdict = self.check(msg, my_user_id, self_chat)
+        verdict = self.check(msg, my_user_id, self_chat, outgoing)
         if verdict == 'denied':
             if self.denied and self.cfg.get('deny_reply'):
                 await self.denied(msg)

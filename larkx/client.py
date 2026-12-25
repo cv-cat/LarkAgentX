@@ -1,6 +1,7 @@
 import asyncio
 import threading
 import time
+from typing import Optional
 from urllib.parse import urlencode
 import requests
 import websockets
@@ -389,17 +390,17 @@ class LarkClient:
             self._thread_chats[chat_id] = decoders.is_thread_chat(info)
         return self._thread_chats[chat_id]
 
-    def is_self_chat(self, chat_id: str) -> bool:
-        """「和自己的会话」。查询失败一律当不是,宁可不触发也不要误把发给别人的消息交给 agent。"""
+    def is_self_chat(self, chat_id: str) -> Optional[bool]:
+        """「和自己的会话」。查询失败时返回 None,不触发自聊或外发。"""
         chat_id = str(chat_id)
         if chat_id not in self._self_chats:
             try:
                 info = self.get_chat_info(chat_id)
             except Exception as e:
-                self.log.debug(f'查询会话成员失败,按普通私聊处理: {e}')
-                return False
+                self.log.debug(f'查询会话成员失败,跳过本人消息: {e}')
+                return None
             if info is None:
-                return False
+                return None
             self._self_chats[chat_id] = decoders.is_self_chat(info)
         return self._self_chats[chat_id]
 
