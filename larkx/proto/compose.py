@@ -17,6 +17,7 @@ import re
 from .gateway import _lark_all
 from .ids import generate_request_cid
 
+SEND_CID_PREFIX = 'LarkX'  # 回显可能早于发送回执,先用客户端消息 ID 识别程序发送
 TYPE_POST, TYPE_FILE, TYPE_TEXT, TYPE_IMAGE = 2, 3, 4, 5
 TEXT, PARA, AT, LINK, DOCS, UL, OL, LI, QUOTE, CODE_BLOCK = 1, 3, 5, 6, 22, 26, 27, 28, 29, 31
 BOLD = ('fontWeight', 'bold')
@@ -295,7 +296,7 @@ def message_request(chat_id: str, *, text: str = None, markdown: str = None, men
     L = _lark_all()
     req = L.messages.PutMessageRequest()
     req.chatId = str(chat_id)
-    req.cid = generate_request_cid()
+    req.cid = SEND_CID_PREFIX + generate_request_cid()
     req.isNotified = True
     req.version = 1
     if root_id:

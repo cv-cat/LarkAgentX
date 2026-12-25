@@ -315,7 +315,7 @@ export function SettingsPage({ account: a }: { account: Account }) {
             </Card>
           </Section>
 
-          <Section id="triggers" title="触发规则" note="留空则处理所有消息，多个条件需同时满足。你发给他人的消息不会触发。">
+          <Section id="triggers" title="触发规则" note="多个条件需同时满足。未设置前缀时，本人发给他人的消息不会触发。">
             <Card className="flex flex-col gap-4 p-5">
               <div className="grid gap-4 sm:grid-cols-2">
                 <Field label="前缀"><Input value={s.triggers.prefix} maxLength={64} onChange={(e) => trig('prefix', e.target.value)} placeholder="例如 /run" /></Field>
@@ -324,6 +324,12 @@ export function SettingsPage({ account: a }: { account: Account }) {
                   <TagInput value={s.triggers.keywords} onChange={(v) => trig('keywords', v)} placeholder="命中任一即可，回车添加" />
                 </div>
               </div>
+              <SwitchRow
+                title="允许处理本人发送的消息"
+                hint="在私聊或群聊中，以配置的触发前缀开头并写下问题，无需 @ 自己。前缀留空时不生效。问题和回复对原会话成员可见。"
+                checked={s.triggers.outgoing_enabled}
+                onChange={(v) => trig('outgoing_enabled', v)}
+              />
               <button type="button" className="flex items-center gap-1 self-start text-small text-fg-3 hover:text-fg-1" onClick={() => setMore(!more)}>
                 <ChevronRight className={cn('size-3.5 transition-transform', more && 'rotate-90')} />
                 更多条件

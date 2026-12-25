@@ -50,6 +50,8 @@ Claude Code or Codex must be installed on the same machine. Scan with the scanne
 
 Accounts, chat history, reply modes, the agent and trigger rules are all managed here. Changes apply right away. [Try the demo](https://larkagentx.cvcat.site/console).
 
+Under Settings → Trigger rules, enable “允许处理本人发送的消息” (off by default, `LARKX_TRIGGER_OUTGOING_ENABLED`). Start a direct or group message with your configured prefix followed by a question. No self-mention is needed. A blank prefix or a prefix alone will not trigger a reply. Chat, sender and keyword filters still apply. Everyone in the original chat can see the question and reply. Self-chat has its own switch.
+
 ## Why LarkAgentX
 
 <img src="static/resource/mascot/laptop.webp" alt="The mascot typing on a laptop" width="150" align="right">

@@ -41,6 +41,7 @@ DEFAULTS = {
         "group_at_only": False,
         "dm_enabled": True,
         "self_chat_enabled": False,
+        "outgoing_enabled": False,
     },
 }
 
@@ -59,6 +60,7 @@ TRIGGER_ENV = {
     "group_at_only": "LARKX_TRIGGER_GROUP_AT_ONLY",
     "dm_enabled": "LARKX_TRIGGER_DM_ENABLED",
     "self_chat_enabled": "LARKX_TRIGGER_SELF_CHAT_ENABLED",
+    "outgoing_enabled": "LARKX_TRIGGER_OUTGOING_ENABLED",
 }
 
 
@@ -100,7 +102,7 @@ def load_config(overrides: dict = None) -> dict:
         v = os.environ.get(env_name)
         if v is None:
             continue
-        if key in ("group_at_only", "dm_enabled", "self_chat_enabled"):
+        if key in ("group_at_only", "dm_enabled", "self_chat_enabled", "outgoing_enabled"):
             triggers[key] = _as_bool(v)
         elif isinstance(DEFAULTS["triggers"][key], list):
             triggers[key] = _as_list(v)

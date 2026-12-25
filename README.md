@@ -50,6 +50,8 @@ lark web            # 打开 http://127.0.0.1:8765 ，扫码添加账号
 
 账号、聊天记录、回复方式、agent 和触发规则都在这里管理，保存后立即生效。[在线体验](https://larkagentx.cvcat.site/console)
 
+在「设置 → 触发规则」中开启「允许处理本人发送的消息」（默认关闭，环境变量 `LARKX_TRIGGER_OUTGOING_ENABLED`），即可在发给他人的私聊或群聊中使用配置的触发前缀加问题，无需 @ 自己。前缀为空或只有前缀时不触发。会话范围、名单和关键词仍生效。问题和回复都对原会话成员可见。自聊由「处理『和自己的会话』」单独控制。
+
 ## 为什么用 LarkAgentX
 
 <img src="static/resource/mascot/laptop.webp" alt="吉祥物盘腿坐着敲电脑" width="150" align="right">

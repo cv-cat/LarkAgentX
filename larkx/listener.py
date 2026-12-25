@@ -17,6 +17,7 @@ from .agent.dispatcher import is_stale
 from .auth import AuthExpired, LarkAuth
 from .client import LarkClient
 from .locks import FileLock
+from .proto.compose import SEND_CID_PREFIX
 from .storage import Storage
 
 
@@ -46,7 +47,7 @@ class Listener:
     ACTIVE = ('starting', 'connecting', 'running', 'reconnecting')
     CLOSED_WAIT = 2     # 服务端正常关闭 WS 后多久重连
     ERROR_WAIT = 10     # 异常断开后多久重连
-    SELF_ECHO_WAIT = 3  # 和自己的会话: 等 lark send 把自己发的消息落库,再判断回显是不是用户亲手发的
+    SELF_ECHO_WAIT = 3  # 等 lark send 把自己发的消息落库,再判断回显是不是用户亲手发的
 
     def __init__(self, account_id: str=None, agent: bool=True, cfg: dict=None):
         self.account_id = accounts.normalize(account_id)
@@ -127,6 +128,27 @@ class Listener:
             return ''
         return asyncio.run_coroutine_threadsafe(self._run_review(), self.client.loop).result(timeout=30)
 
+    async def _manual_triggers(self, msg):
+        """返回自聊和外发标记。程序回显返回 None,连控制命令也不执行。"""
+        if (msg.get('cid') or '').startswith(SEND_CID_PREFIX):
+            return None
+        chat_id = msg['chat_id']
+        dm = msg.get('chat_type') == 1
+        self_chat = dm and (self.cfg.get('triggers') or {}).get('self_chat_enabled', False)
+        outgoing = self.dispatcher.matches_prefix(msg, outgoing=True)
+        if not (self_chat or outgoing):
+            return False, False
+        if dm:
+            is_self = await asyncio.to_thread(self.client.is_self_chat, chat_id)
+            self_chat = self_chat and is_self is True
+            outgoing = outgoing and is_self is False
+        if self_chat or outgoing:
+            # 部分回显没有 cid。先等发送回执落库,再判断,补全 position 也会被视为首次入库。
+            await asyncio.sleep(self.SELF_ECHO_WAIT)
+            if self.storage.message_exists(msg['msg_id'], chat_id):
+                return None
+        return self_chat, outgoing
+
     async def _run(self, auth: LarkAuth=None):
         lock = AccountLock(self.account_id)
         if not lock.acquire():
@@ -181,13 +203,7 @@ class Listener:
                     name_cache[chat_id] = sender_name
                     st.update_chat_name(chat_id, sender_name, chat_type)
             chat_name = name_cache.get(chat_id) or ''
-            typed_in_self_chat = False
-            if is_own and chat_type == 1 and self.dispatcher and (cfg.get('triggers') or {}).get('self_chat_enabled'):
-                if await asyncio.to_thread(client.is_self_chat, chat_id):
-                    # agent 的回复(lark send)和网页发的消息都按服务端 id 先落库;等落完,库里没有的才是用户亲手发的。
-                    # 这一步挡的是死循环: agent 在这个会话里回复,回显回来不能再交给 agent
-                    await asyncio.sleep(self.SELF_ECHO_WAIT)
-                    typed_in_self_chat = not st.message_exists(msg['msg_id'], chat_id)
+            manual = await self._manual_triggers(msg) if is_own and self.dispatcher else (False, False)
             saved = st.save_message(msg, sender_name=sender_name, chat_name=chat_name,
                                     direction='out' if is_own else 'in')
             if saved:
@@ -202,8 +218,9 @@ class Listener:
                 stale = catchup and is_stale(msg)
                 if cfg.get('mark_read') and not is_own and msg.get('position') and not stale:
                     await asyncio.to_thread(client.mark_read, chat_id, msg['position'], [msg['msg_id']])
-                if self.dispatcher and not stale:
-                    await self.dispatcher.submit(msg, chat_name=chat_name, sender_name=sender_name, my_user_id=auth.user_id, self_chat=typed_in_self_chat)
+                if self.dispatcher and not stale and manual is not None:
+                    self_chat, outgoing = manual
+                    await self.dispatcher.submit(msg, chat_name=chat_name, sender_name=sender_name, my_user_id=auth.user_id, self_chat=self_chat, outgoing=outgoing)
             return saved
 
         self._on_message, self._auth = on_message, auth
