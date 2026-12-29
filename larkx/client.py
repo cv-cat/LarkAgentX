@@ -1,4 +1,5 @@
 import asyncio
+from collections import OrderedDict
 import threading
 import time
 from urllib.parse import urlencode
@@ -12,6 +13,110 @@ from .proto.ids import generate_access_key, generate_long_request_id, generate_r
 CMD_PUSH_MESSAGES = 6    # 新消息推送
 CMD_BATCH_COPY = 134     # 逐条转发:只推来消息 id 和最后一条
 CMD_PUSH_SID = 6000      # 只推来 sid,完整内容要按 sid 再拉
+CMD_PULL_CHAT_OPEN_ID_BY_IDS = 5922  # 群/会话数字 chat_id -> Open Platform oc_... 映射
+
+OPEN_CHAT_ID_CACHE_MAX = 2000
+OPEN_CHAT_UNTRANSLATABLE_TTL = 6 * 3600
+OPEN_CHAT_BATCH_SIZE = 50
+
+
+def _encode_varint(value: int) -> bytes:
+    if value < 0:
+        value &= (1 << 64) - 1
+    out = bytearray()
+    while True:
+        byte = value & 0x7F
+        value >>= 7
+        if value:
+            out.append(byte | 0x80)
+        else:
+            out.append(byte)
+            return bytes(out)
+
+
+def _decode_varint(buf: bytes, pos: int, limit: int = -1) -> tuple:
+    end = len(buf) if limit < 0 else min(limit, len(buf))
+    result = 0
+    shift = 0
+    while pos < end:
+        b = buf[pos]
+        pos += 1
+        result |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            return result, pos
+        shift += 7
+        if shift >= 70:
+            raise ValueError('protobuf varint overflow')
+    raise ValueError('truncated protobuf varint')
+
+
+def _skip_pb_field(buf: bytes, pos: int, wire_type: int, limit: int = -1) -> int:
+    end = len(buf) if limit < 0 else min(limit, len(buf))
+    if wire_type == 0:
+        _, pos = _decode_varint(buf, pos, end)
+        return pos
+    if wire_type == 1:
+        nxt = pos + 8
+        if nxt > end:
+            raise ValueError('truncated protobuf fixed64 field')
+        return nxt
+    if wire_type == 2:
+        length, pos = _decode_varint(buf, pos, end)
+        nxt = pos + length
+        if nxt > end:
+            raise ValueError('truncated protobuf length-delimited field')
+        return nxt
+    if wire_type == 5:
+        nxt = pos + 4
+        if nxt > end:
+            raise ValueError('truncated protobuf fixed32 field')
+        return nxt
+    raise ValueError(f'unsupported protobuf wire type: {wire_type}')
+
+
+def encode_pull_chat_open_id_request(chat_ids) -> bytes:
+    """编码 chats.PullChatOpenIDByIdsRequest { repeated int64 chat_id_list = 1; }。"""
+    chunks = []
+    for cid in chat_ids:
+        chunks.append(b'\x08' + _encode_varint(int(cid)))
+    return b''.join(chunks)
+
+
+def decode_pull_chat_open_id_response(payload: bytes) -> dict:
+    """解码 chats.PullChatOpenIDByIdsResponse { map<int64, string> chat_open_id_info = 1; }。"""
+    out = {}
+    pos = 0
+    n = len(payload)
+    while pos < n:
+        tag, pos = _decode_varint(payload, pos, n)
+        field_num, wire_type = tag >> 3, tag & 0x07
+        if field_num == 1 and wire_type == 2:
+            entry_len, pos = _decode_varint(payload, pos, n)
+            entry_end = pos + entry_len
+            if entry_end > n:
+                raise ValueError('truncated protobuf map entry')
+            key_val = None
+            str_val = ''
+            ep = pos
+            while ep < entry_end:
+                etag, ep = _decode_varint(payload, ep, entry_end)
+                efn, ewt = etag >> 3, etag & 0x07
+                if efn == 1 and ewt == 0:
+                    key_val, ep = _decode_varint(payload, ep, entry_end)
+                elif efn == 2 and ewt == 2:
+                    slen, ep = _decode_varint(payload, ep, entry_end)
+                    if ep + slen > entry_end:
+                        raise ValueError('truncated protobuf map string value')
+                    str_val = payload[ep:ep + slen].decode('utf-8', errors='replace')
+                    ep += slen
+                else:
+                    ep = _skip_pb_field(payload, ep, ewt, entry_end)
+            if key_val is not None and str_val:
+                out[str(key_val)] = str_val
+            pos = entry_end
+        else:
+            pos = _skip_pb_field(payload, pos, wire_type, n)
+    return out
 
 
 class LarkClient:
@@ -26,7 +131,11 @@ class LarkClient:
         self._loop_started = False
         self._thread_chats = {}
         self._self_chats = {}
+        self._crypto_chats = {}
         self._bots = {}
+        self._open_chat_ids = OrderedDict()
+        self._open_chat_untranslatable = OrderedDict()
+        self._cache_lock = threading.Lock()
         self._bad_frames = 0
         self._bad_frame_warned = 0.0
 
@@ -402,6 +511,127 @@ class LarkClient:
                 return False
             self._self_chats[chat_id] = decoders.is_self_chat(info)
         return self._self_chats[chat_id]
+
+    def is_crypto_chat(self, chat_id: str) -> bool:
+        """判断是否为加密群/加密会话（加密会话严禁通过 OpenAPI 发送明文卡片；查询失败或无信息时保守 fail-closed 返回 True）。"""
+        chat_id = str(chat_id)
+        with self._cache_lock:
+            if chat_id in self._crypto_chats:
+                return self._crypto_chats[chat_id]
+        try:
+            info = self.get_chat_info(chat_id)
+        except Exception as e:
+            self.log.debug(f'查询会话加密状态失败,保守按加密处理: {e}')
+            return True
+        if info is None:
+            return True
+        is_crypto = decoders.is_crypto_chat(info)
+        with self._cache_lock:
+            self._crypto_chats[chat_id] = is_crypto
+        return is_crypto
+
+    def _remember_open_chat_id(self, chat_id: str, open_chat_id: str):
+        with self._cache_lock:
+            self._open_chat_untranslatable.pop(chat_id, None)
+            self._open_chat_ids.pop(chat_id, None)
+            self._open_chat_ids[chat_id] = open_chat_id
+            while len(self._open_chat_ids) > OPEN_CHAT_ID_CACHE_MAX:
+                self._open_chat_ids.popitem(last=False)
+
+    def _remember_open_chat_untranslatable(self, chat_id: str):
+        with self._cache_lock:
+            self._open_chat_untranslatable.pop(chat_id, None)
+            self._open_chat_untranslatable[chat_id] = time.time() + OPEN_CHAT_UNTRANSLATABLE_TTL
+            while len(self._open_chat_untranslatable) > OPEN_CHAT_ID_CACHE_MAX:
+                self._open_chat_untranslatable.popitem(last=False)
+
+    def _is_open_chat_untranslatable(self, chat_id: str) -> bool:
+        with self._cache_lock:
+            exp = self._open_chat_untranslatable.get(chat_id)
+            if exp is None:
+                return False
+            if exp <= time.time():
+                self._open_chat_untranslatable.pop(chat_id, None)
+                return False
+            return True
+
+    def translate_open_chat_ids(self, chat_ids) -> dict:
+        """批量将数字 chat_id 映射为 Open Platform oc_... ID（cmd=5922），HTTP 400 时自动二分隔离不可转换 ID。"""
+        from .proto import gateway
+        numeric_ids = [str(c) for c in dict.fromkeys(chat_ids) if str(c).isdigit()]
+        if not numeric_ids:
+            return {}
+        found = {}
+
+        def _query(batch):
+            if not batch:
+                return
+            pkt = gateway.build_packet(
+                CMD_PULL_CHAT_OPEN_ID_BY_IDS,
+                generate_long_request_id(),
+                req_bytes=encode_pull_chat_open_id_request(batch),
+            )
+            try:
+                content = self._gateway_post(pkt)
+            except requests.HTTPError as err:
+                status = getattr(getattr(err, 'response', None), 'status_code', None)
+                if status == 400:
+                    if len(batch) == 1:
+                        self._remember_open_chat_untranslatable(batch[0])
+                        return
+                    mid = (len(batch) + 1) // 2
+                    _query(batch[:mid])
+                    _query(batch[mid:])
+                    return
+                raise
+            resp_pkt = P.Packet()
+            resp_pkt.ParseFromString(content)
+            if resp_pkt.status and resp_pkt.status != 0:
+                raise RuntimeError(f'cmd=5922 gateway packet status={resp_pkt.status}')
+            mapping = decode_pull_chat_open_id_response(resp_pkt.payload) if resp_pkt.payload else {}
+            for cid in batch:
+                oid = mapping.get(cid, '')
+                if oid.startswith('oc_'):
+                    self._remember_open_chat_id(cid, oid)
+                    found[cid] = oid
+                else:
+                    self._remember_open_chat_untranslatable(cid)
+
+        for i in range(0, len(numeric_ids), OPEN_CHAT_BATCH_SIZE):
+            _query(numeric_ids[i:i + OPEN_CHAT_BATCH_SIZE])
+        return found
+
+    def get_open_chat_id(self, chat_id: str):
+        """查询单个会话的 Open Platform oc_... ID（LRU 缓存 + 6h 负缓存 + cmd=5922）。"""
+        cid = str(chat_id or '').strip()
+        if not cid:
+            return None
+        if cid.startswith('oc_'):
+            return cid
+        with self._cache_lock:
+            cached = self._open_chat_ids.get(cid)
+            if cached is not None:
+                self._open_chat_ids.move_to_end(cid)
+                return cached
+        if self._is_open_chat_untranslatable(cid):
+            return None
+        try:
+            info = self.get_chat_info(cid)
+            if isinstance(info, dict):
+                embedded = info.get('openChatId') or info.get('open_chat_id') or ''
+                if isinstance(embedded, str) and embedded.startswith('oc_'):
+                    self._remember_open_chat_id(cid, embedded)
+                    return embedded
+        except Exception:
+            pass
+        if not cid.isdigit():
+            return None
+        try:
+            mapped = self.translate_open_chat_ids([cid])
+            return mapped.get(cid)
+        except Exception as e:
+            self.log.debug(f'转换 open_chat_id 失败({cid}): {e}')
+            return None
 
     def pull_history(self, chat_id: str, positions, save_storage=None):
         resp = self.api('messages.PullMessagesByPositionsRequest', {'chatId': str(chat_id), 'positions': [int(p) for p in positions]})

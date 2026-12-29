@@ -110,7 +110,69 @@ export interface Settings {
   deny_reply: string
   memory_enabled: boolean
   memory_review_at: string
+  stand_in_card: boolean
+  stand_in_card_live_progress: boolean
   triggers: Triggers
+}
+
+export interface UserOpenApiStatus {
+  enabled: boolean
+  ready: boolean
+  domain: string
+  base_url: string
+  allowed_custom_domains: string[]
+  source: 'env' | 'stored' | 'mixed' | 'none'
+  credentials: {
+    app_id_configured: boolean
+    app_id_masked?: string
+    app_secret_configured: boolean
+    user_access_token_configured: boolean
+    user_access_token_source?: string
+    user_access_token_masked?: string
+    refresh_token_configured: boolean
+    token_file?: string
+    token_file_readable?: boolean
+    token_expires_at?: number
+  }
+  capabilities: {
+    send_as_user: boolean
+    cardkit_streaming: boolean
+    callback_listener: boolean
+    oauth_helper: boolean
+  }
+  callback_listener: {
+    enabled: boolean
+    connected: boolean
+    event_count: number
+    last_error?: string
+  }
+  group_message_lookup?: {
+    tat_fallback_available: boolean
+    uat_missing_read_scope: boolean
+    last_source?: 'uat' | 'tat' | 'none'
+    last_error_code?: number
+    last_error?: string
+    updated_at?: number
+  }
+  oauth_redirect_uri?: string
+  last_error?: string
+}
+
+export interface UserOpenApiProbeResult {
+  ok: boolean
+  status: 'passed' | 'partial' | 'skipped' | 'failed'
+  summary: { passed: number; skipped: number; failed: number; cleanup_failed: number }
+  results: Array<{
+    probe: string
+    ok: boolean
+    status: string
+    step: string
+    message_id?: string
+    cleanup_status?: string
+    code?: number
+    msg?: string
+    detail?: string
+  }>
 }
 
 export interface Person {
@@ -175,6 +237,8 @@ export function onUnauthorized(fn: () => void) {
 }
 
 function errorText(data: unknown, res: Response): string {
+  const errObj = (data as { error?: { code?: string; message?: string } } | null)?.error
+  if (errObj?.message) return errObj.code ? `${errObj.code}: ${errObj.message}` : errObj.message
   const d = (data as { detail?: unknown } | null)?.detail
   if (Array.isArray(d)) return d.map((e: { loc?: unknown[]; msg?: string }) => `${(e.loc || []).slice(1).join('.')}: ${e.msg}`).join('; ')
   return typeof d === 'string' ? d : `${res.status} ${res.statusText}`

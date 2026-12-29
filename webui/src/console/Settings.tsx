@@ -5,6 +5,7 @@ import { Link, navigate } from '../router'
 import { useConsole } from '../store'
 import { AccountAvatar, Avatar, Button, Card, Confirm, Field, Input, Seg, SwitchRow, TagInput, Textarea, attempt, cn, toast } from '../ui'
 import { deleteHint } from './Accounts'
+import { UserOpenApiSection } from './UserOpenApiSection'
 
 const SECTIONS = [
   { id: 'account', label: '账号' },
@@ -13,6 +14,7 @@ const SECTIONS = [
   { id: 'triggers', label: '触发规则' },
   { id: 'memory', label: '长期记忆' },
   { id: 'danger', label: '危险操作' },
+  { id: 'card', label: '用户态卡片' },
 ]
 
 /** 名单里的人: 按名字搜索添加,显示头像和名字;也可以直接粘贴 user_id 回车 */
@@ -195,7 +197,8 @@ export function SettingsPage({ account: a }: { account: Account }) {
           ))}
         </nav>
 
-        <form className="flex min-w-0 flex-col gap-8 pb-16" onSubmit={(e) => { e.preventDefault(); void save() }}>
+        <div className="flex min-w-0 flex-col gap-8 pb-16">
+          <form className="flex min-w-0 flex-col gap-8" onSubmit={(e) => { e.preventDefault(); void save() }}>
           <Section id="account" title="账号" note="姓名、头像和公司信息来自飞书。">
             <Card className="p-5">
               <div className="flex items-center gap-3">
@@ -284,6 +287,20 @@ export function SettingsPage({ account: a }: { account: Account }) {
                   checked={s.ack_reaction}
                   onChange={(v) => set('ack_reaction', v)}
                 />
+                <SwitchRow
+                  title="替身飞书卡片模式（send_as_user）"
+                  hint="默认关闭。需先在下方「用户态卡片」开启并配置 UAT。开启且就绪后，群聊/话题群回复会以无头个人卡片 100% 收敛在原消息话题内。"
+                  checked={s.stand_in_card}
+                  onChange={(v) => set('stand_in_card', v)}
+                />
+                {s.stand_in_card && (
+                  <SwitchRow
+                    title="实时进度卡原地刷新（PATCH）"
+                    hint="默认关闭，减少刷屏。开启后会在原话题先发极简灰字进度卡，完成后原地翻转为最终无头卡片。"
+                    checked={s.stand_in_card_live_progress}
+                    onChange={(v) => set('stand_in_card_live_progress', v)}
+                  />
+                )}
                 <div className="py-3">
                   <Field label="回复署名（可选）" hint="加在 Agent 发出的每条消息末尾。你自己发的消息不加。">
                     <Input value={s.reply_signature} maxLength={100} onChange={(e) => set('reply_signature', e.target.value)} placeholder="例如：—— 🤖 数字分身" />
@@ -411,7 +428,12 @@ export function SettingsPage({ account: a }: { account: Account }) {
               </div>
             </div>
           )}
-        </form>
+          </form>
+
+          <Section id="card" title="用户态卡片（send_as_user）" note="独立保存于账号目录 user_openapi.json（0600），保存常规设置不会清空凭据。">
+            <UserOpenApiSection accountId={a.id} />
+          </Section>
+        </div>
       </div>
       <Confirm
         open={removing}

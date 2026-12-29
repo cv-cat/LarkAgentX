@@ -18,6 +18,7 @@ from ..agent.backend import BACKENDS
 from ..auth import AuthExpired, LarkAuth
 from ..client import LarkClient
 from ..listener import Listener
+from ..openapi.turn_guard import create_account_openapi_service
 from ..region import REGIONS, get_region
 from ..storage import Storage
 from .login import LoginFlow
@@ -75,6 +76,7 @@ class Manager:
         self.logins = {}
         self.storages = {}
         self.clients = {}
+        self.openapi_services = {}
         self.logs = LogBuffer()
         self._client_lock = threading.Lock()
         self._client_fail = {}
@@ -211,9 +213,26 @@ class Manager:
         st = self.storages.pop(account_id, None)
         if st:
             st.close()
+        svc = self.openapi_services.pop(account_id, None)
+        if svc:
+            svc.stop()
         self.clients.pop(account_id, None)
         accounts.delete(account_id)
         self.logs.drop(account_id)
+
+    def openapi_service(self, account_id: str):
+        """按账号隔离的单一 UserOpenApiService 实例：Manager 与 Listener 共享，消除启动期双实例竞态。"""
+        account_id = self.require(account_id)
+        with self._client_lock:
+            svc = self.openapi_services.get(account_id)
+            if svc is None:
+                listener = self.listeners.get(account_id)
+                if listener and listener.openapi_service is not None and listener.active:
+                    svc = listener.openapi_service
+                else:
+                    svc = create_account_openapi_service(account_id)
+                self.openapi_services[account_id] = svc
+            return svc
 
     async def delete(self, account_id: str):
         account_id = self.require(account_id)
@@ -243,6 +262,8 @@ class Manager:
             'deny_reply': cfg['deny_reply'],
             'memory_enabled': bool(cfg['memory_enabled']),
             'memory_review_at': cfg['memory_review_at'],
+            'stand_in_card': bool(cfg.get('stand_in_card', False)),
+            'stand_in_card_live_progress': bool(cfg.get('stand_in_card_live_progress', False)),
             'triggers': cfg['triggers'],
         }
 
@@ -312,7 +333,8 @@ class Manager:
             raise Conflict('正在扫码登录，请先完成或取消')
         if not LarkAuth(account_id).cookies:
             raise Conflict('还没有登录凭证，请先登录')
-        listener = Listener(account_id, agent=True)
+        svc = self.openapi_service(account_id)
+        listener = Listener(account_id, agent=True, openapi_service=svc)
         self.listeners[account_id] = listener
         listener.task = asyncio.create_task(self._supervise(listener))
         return self.describe(account_id)
@@ -355,6 +377,9 @@ class Manager:
             self.cancel_login(account_id)
         for st in self.storages.values():
             st.close()
+        for svc in self.openapi_services.values():
+            svc.stop()
+        self.openapi_services.clear()
         for client in self.clients.values():
             client.close()
         logger.remove(self._sink_id)

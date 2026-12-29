@@ -72,6 +72,7 @@ lark forward <msg_id> --to <id>   # 转发；--merge 合并成一条聊天记录
 lark memory add "<内容>"          # 长期记忆；lark memory 查看，edit、rm 修改和删除
 lark task add --in 30m "<内容>"   # 定时任务；也可以用 --at、--daily，lark task 查看
 lark history <chat_id> --save     # 拉历史消息
+lark card status                  # 用户态 OpenAPI（send_as_user）自定义卡片与替身卡片模式（默认关闭，详见 docs/send-as-user-cards.md）
 lark api <type> '<json>'          # 调任意网关接口
 ```
 

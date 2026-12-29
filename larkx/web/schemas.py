@@ -56,6 +56,8 @@ class SettingsIn(BaseModel):
     deny_reply: str = Field('', max_length=500)           # 不在「只处理这些发送者」里的人触发时回的话
     memory_enabled: bool = False
     memory_review_at: str = Field('00:00', pattern=r'^(([01]\d|2[0-3]):[0-5]\d)?$')   # 每日回顾时间,空 = 不回顾
+    stand_in_card: bool = False                           # 替身飞书卡片模式（严格默认关闭，不随 OpenAPI 总开关自动开启）
+    stand_in_card_live_progress: bool = False             # 实时进度卡原地刷新（默认关闭，减少刷屏）
     triggers: TriggersIn = Field(default_factory=TriggersIn)
 
 

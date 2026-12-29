@@ -78,3 +78,39 @@ class AgentSent(Base):
     __tablename__ = 'agent_sent'
     msg_id = Column(String(32), primary_key=True)
     chat_id = Column(String(32), default='')
+
+
+class CardEcho(Base):
+    """send_as_user 卡片跨进程回显防自触发账本（uuid/cid 绑定 + 19 位数字 ID 提升 + 内容指纹 + 发送中屏障）。"""
+    __tablename__ = 'card_echo_ledger'
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    chat_id = Column(String(64), nullable=False, index=True)
+    uuid = Column(String(64), default='', index=True)
+    om_id = Column(String(64), default='')
+    numeric_msg_id = Column(String(64), default='', index=True)
+    fingerprint = Column(String(64), default='', index=True)
+    in_flight = Column(Integer, default=0)
+    created_at = Column(BigInteger, default=0)
+    expires_at = Column(BigInteger, default=0)
+
+
+class StandInTurn(Base):
+    """Listener 与 Agent CLI 子进程共享的替身卡片轮次上下文与进度卡原子认领表。"""
+    __tablename__ = 'stand_in_turns'
+    turn_id = Column(String(64), primary_key=True)
+    chat_id = Column(String(64), nullable=False, index=True)
+    trigger_msg_id = Column(String(64), default='')
+    thread_root_id = Column(String(64), default='')
+    open_chat_id = Column(String(64), default='')
+    target_kind = Column(String(16), default='fallback')
+    target_om_id = Column(String(64), default='')
+    target_thread_id = Column(String(64), default='')
+    reply_in_thread = Column(Integer, default=0)
+    card_mode_active = Column(Integer, default=0)
+    thread_required = Column(Integer, default=0)
+    progress_om_id = Column(String(64), default='')
+    progress_closed = Column(Integer, default=0)
+    external_card_sent = Column(Integer, default=0)
+    raw_footer = Column(Text, default='')
+    created_at = Column(BigInteger, default=0)
+    closed_at = Column(BigInteger, default=0)

@@ -72,6 +72,7 @@ lark forward <msg_id> --to <id>   # forward; --merge combines them into one chat
 lark memory add "<text>"          # long-term memory; lark memory lists it, edit / rm change or delete entries
 lark task add --in 30m "<text>"   # scheduled task; --at and --daily also work, lark task lists them
 lark history <chat_id> --save     # pull message history
+lark card status                  # user-mode OpenAPI (send_as_user) cards & stand-in card mode (disabled by default; see docs/send-as-user-cards.md)
 lark api <type> '<json>'          # call any gateway API
 ```
 

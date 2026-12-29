@@ -11,6 +11,13 @@ from . import accounts
 from .auth import AuthExpired, LarkAuth
 from .client import LarkClient
 from .listener import Listener, ListenerError
+from .openapi.cli_card import register_card_subparser, run_card_command
+from .openapi.service import UserOpenApiServiceError
+from .openapi.turn_guard import (
+    assert_stand_in_thread_guard,
+    create_account_openapi_service,
+    deliver_agent_send_as_card,
+)
 from .region import REGIONS, get_region
 from .storage import Storage
 
@@ -188,26 +195,63 @@ def _parse_mentions(client, chat_id: str, items: list) -> list:
 def cmd_send(args):
     from .media import UploadError, upload_file, upload_image
     from .proto.compose import plain_markdown
+    args.chat_id = str(args.chat_id or '').strip()
     text = _read_text(args.text)
     if not text.strip() and not (args.image or args.file):
         print('没有要发送的内容', file=sys.stderr)
         return 1
-    client = LarkClient(LarkAuth(args.account))
     st = Storage(account_id=args.account)
     agent = _is_agent()
     target = {'root_id': args.root, 'quote_id': args.quote}
+
+    # 群聊替身强话题收敛硬闸门（口子 A）：即使 agent 漏传 --root 或误传 --quote，也强制收敛回原话题
+    env_chat_id = str(os.environ.get('LARKX_CHAT_ID') or '').strip()
+    norm_arg_chat = str(int(args.chat_id)) if args.chat_id.isdigit() else args.chat_id
+    norm_env_chat = str(int(env_chat_id)) if env_chat_id.isdigit() else env_chat_id
+    if agent and os.environ.get('LARKX_THREAD_REQUIRED') == '1' and norm_arg_chat and norm_arg_chat == norm_env_chat:
+        forced_root = (os.environ.get('LARKX_THREAD_ROOT') or '').strip() or args.root
+        if forced_root:
+            target = {'root_id': forced_root, 'quote_id': None}
+
+    text_sent_as_card = False
+    if text.strip() and agent and not args.mention and os.environ.get('LARKX_TURN_ID'):
+        turn = st.turn_get(os.environ['LARKX_TURN_ID'])
+        turn_chat = str((turn or {}).get('chat_id') or '').strip()
+        norm_turn_chat = str(int(turn_chat)) if turn_chat.isdigit() else turn_chat
+        if turn and turn.get('card_mode_active') and norm_turn_chat == norm_arg_chat:
+            raw_sig = (accounts.get_settings(args.account).get('reply_signature') or '').strip()
+            svc = create_account_openapi_service(args.account)
+            res = deliver_agent_send_as_card(
+                storage=st,
+                service=svc,
+                turn=turn,
+                text=text,
+                raw_footer=raw_sig,
+            )
+            if res.get('delivered'):
+                print(f"已发送卡片 msg_id={res['message_id']}")
+                text_sent_as_card = True
+            elif res.get('uncertain'):
+                # 结果不确定态绝不降级原生补发，防双发！
+                print(f"发送卡片结果不确定（为防重复发送未回退原生消息）: {res.get('error')}", file=sys.stderr)
+                return 1
+
+    if text_sent_as_card and not (args.image or args.file):
+        return 0
+
+    client = LarkClient(LarkAuth(args.account))
 
     def done(msg_id, content, msg_type, type_name) -> bool:
         if not msg_id:
             print('发送失败', file=sys.stderr)
             return False
-        st.save_sent(msg_id, args.chat_id, content, client.auth.user_id, root_id=args.root, msg_type=msg_type, msg_type_name=type_name)
+        st.save_sent(msg_id, args.chat_id, content, client.auth.user_id, root_id=target['root_id'], msg_type=msg_type, msg_type_name=type_name)
         if agent:
             st.mark_agent_sent(msg_id, args.chat_id)
         print(f'已发送 msg_id={msg_id}')
         return True
 
-    if text.strip():
+    if text.strip() and not text_sent_as_card:
         # 回复署名只加在 agent 发的消息上
         sig = (accounts.get_settings(args.account).get('reply_signature') or '').strip() if agent else ''
         if sig:
@@ -251,6 +295,12 @@ def cmd_recall(args):
 
 
 def cmd_forward(args):
+    args.to = str(args.to or '').strip()
+    try:
+        assert_stand_in_thread_guard(action='forward', chat_id=args.to)
+    except UserOpenApiServiceError as e:
+        print(f'{e.code}: {e.message}', file=sys.stderr)
+        return 2
     client = LarkClient(LarkAuth(args.account))
     try:
         ids = client.forward(args.msg_id, args.to, merge=args.merge)
@@ -525,6 +575,10 @@ def cmd_listen(args):
         return 0
 
 
+def cmd_card(args):
+    return run_card_command(args)
+
+
 def cmd_web(args):
     try:
         import uvicorn
@@ -645,6 +699,7 @@ def main():
     p = sub.add_parser('listen', parents=[acct], help='常驻接收消息')
     p.add_argument('--agent', action='store_true', help='接本地 coding agent 自动回复')
     p.set_defaults(fn=cmd_listen)
+    register_card_subparser(sub, acct, sub_acct, cmd_card)
     p = sub.add_parser('web', help='启动 web 控制台(多账号管理/设置/日志)')
     p.add_argument('--host', default='127.0.0.1', help='监听地址,默认仅本机;非本机地址必须配 --token')
     p.add_argument('--port', type=int, default=8765)
