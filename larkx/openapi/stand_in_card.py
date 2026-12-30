@@ -2,20 +2,11 @@
 from __future__ import annotations
 
 import re
-from typing import Any, Mapping, Optional
+from typing import Optional
 
-import requests
-from pydantic import TypeAdapter
-
+from ._shared import UNCERTAIN_UPSTREAM_CODES, is_uncertain_card_delivery_error
 from .builders import CardJsonObject
-from .harness import (
-    CARD_OUTER_REQUEST_MAX_BYTES,
-    compile_markdown_to_card,
-    compute_stand_in_card_fingerprint,
-    extract_stand_in_card_fingerprint_text,
-)
-from .schemas import SendAsUserCardPreset
-from .transport import UserOpenApiError
+from .harness import CARD_OUTER_REQUEST_MAX_BYTES, compile_markdown_to_card
 
 COLLAPSE_THRESHOLD_CHARS = 550
 FIRST_PARAGRAPH_MAX_CHARS = 360
@@ -28,13 +19,10 @@ _CJK_RE = re.compile(r"[\u3400-\u9fff]")
 _EXPLICIT_FOLD_SIGNAL_RE = re.compile(
     r"(?:<!--\s*detail\s*-->|"
     r"^[ \t]{0,3}#{1,3}[ \t]+(?:(?:明细|详情|证据|过程|详细排查|详细过程|排查详情|原始日志|变更明细|附录)|(?:Details?|Evidence|Appendix)\b)|"
-    r"^[ \t]{0,3}`{3,}(?:vega-lite|open-lark-card)\b|"
+    r"^[ \t]{0,3}`{3,}vega-lite\b|"
     r"\|[^\n]+\|\n[ \t]*\|?[ \t]*:?-{1,}:?)",
     re.IGNORECASE | re.MULTILINE,
 )
-_PRESET_ADAPTER = TypeAdapter(SendAsUserCardPreset)
-
-UNCERTAIN_UPSTREAM_CODES = frozenset({-1, 2200, 230049, 500, 502, 503, 504})
 
 
 def _fold_title_for_answer(text: str) -> str:
@@ -64,8 +52,7 @@ def _scan_fences_and_paragraph_breaks(
                 active_fence = None
         else:
             open_m = re.match(r"^[ \t]*(`{3,}|~{3,})(.*)$", line)
-            is_valid_open = bool(open_m) and (open_m.group(1)[0] == "~" or "`" not in open_m.group(2))
-            if is_valid_open and open_m is not None:
+            if open_m and (open_m.group(1)[0] == "~" or "`" not in open_m.group(2)):
                 if blank_run_start is not None:
                     paragraph_breaks.append((blank_run_start, pos))
                     blank_run_start = None
@@ -83,7 +70,6 @@ def _scan_fences_and_paragraph_breaks(
 
     if active_fence is not None:
         fence_ranges.append((active_fence[2], n, False))
-
     return fence_ranges, paragraph_breaks
 
 
@@ -102,10 +88,7 @@ def _find_sentence_boundary(
         if _is_inside_fence(i, fence_ranges):
             continue
         ch = text[i]
-        if ch in "。！？":
-            if not _is_inside_fence(i + 1, fence_ranges):
-                return i + 1
-        if ch in ".!?" and (i + 1 >= len(text) or text[i + 1].isspace()):
+        if ch in "。！？" or (ch in ".!?" and (i + 1 >= len(text) or text[i + 1].isspace())):
             if not _is_inside_fence(i + 1, fence_ranges):
                 return i + 1
     return -1
@@ -120,7 +103,6 @@ def prepare_long_plain_answer_for_folding(answer: str) -> str:
     heading = _fold_title_for_answer(trimmed)
     fence_ranges, paragraph_breaks = _scan_fences_and_paragraph_breaks(trimmed)
 
-    # 1. 多段时优先在围栏外段落分隔处切分，折叠区只放第 2 段起，零重复首段
     for brk_start, brk_end in paragraph_breaks:
         lead = trimmed[:brk_start].strip()
         rest = trimmed[brk_end:].strip()
@@ -136,7 +118,6 @@ def prepare_long_plain_answer_for_folding(answer: str) -> str:
             return f"{lead}\n\n## {heading}\n\n{rest}"
         break
 
-    # 2. 单段退化：在围栏外按句末标点切分，零重复首段
     boundary = _find_sentence_boundary(trimmed, SENTENCE_SPLIT_MIN_CHARS, SENTENCE_SPLIT_MAX_CHARS, fence_ranges)
     if 0 < boundary < len(trimmed):
         lead = trimmed[:boundary].strip()
@@ -144,7 +125,6 @@ def prepare_long_plain_answer_for_folding(answer: str) -> str:
         if lead and rest:
             return f"{lead}\n\n## {heading}\n\n{rest}"
 
-    # 3. 硬切分兜底：绝不在围栏内部或跨未闭合围栏切分
     clip_end = min(len(trimmed), SUMMARY_HARD_CLIP_CHARS)
     crosses_or_unclosed = any(
         (start < clip_end < end) or ((not closed) and start < clip_end)
@@ -184,19 +164,10 @@ def build_stand_in_progress_card(
     }
 
 
-def _validate_structured_preset(raw: Any) -> Optional[Mapping[str, Any]]:
-    try:
-        model = _PRESET_ADAPTER.validate_python(raw)
-        return model.model_dump(exclude_none=True)
-    except Exception:
-        return None
-
-
 def build_stand_in_final_card(
     *,
     answer: str,
     footer: Optional[str] = None,
-    allow_structured_card_block: bool = False,
     forbid_interactive_controls: bool = True,
 ) -> Optional[CardJsonObject]:
     """严格无头（header is None）个人替身终卡，对齐 botmux 体验。"""
@@ -206,8 +177,6 @@ def build_stand_in_final_card(
         mode="stand-in",
         footer=(footer.strip() if isinstance(footer, str) and footer.strip() else None),
         buttons=[],
-        allow_structured_card_block=allow_structured_card_block,
-        structured_card_validator=_validate_structured_preset,
         forbid_interactive_controls=forbid_interactive_controls,
         max_bytes=CARD_OUTER_REQUEST_MAX_BYTES,
         reserve_bytes=0,
@@ -220,37 +189,10 @@ def build_stand_in_final_card(
     return card
 
 
-def is_uncertain_card_delivery_error(error: BaseException) -> bool:
-    """判断 OpenAPI 发卡失败是否处于结果不确定态（超时/网络/408/5xx/非 JSON/2200/230049），不确定态严禁切原生重发。"""
-    if isinstance(error, (TimeoutError, OSError, requests.RequestException)):
-        return True
-    if getattr(error, "uncertain", False) is True:
-        return True
-    err_code = getattr(error, "code", None)
-    upstream_code = getattr(error, "upstream_code", None)
-    upstream_http_status = getattr(error, "upstream_http_status", None)
-    if err_code in ("USER_OPEN_API_INVALID_RESPONSE", "USER_OPEN_API_ERROR"):
-        return True
-    if isinstance(upstream_http_status, int) and (upstream_http_status >= 500 or upstream_http_status == 408):
-        return True
-    if isinstance(upstream_code, int) and upstream_code in UNCERTAIN_UPSTREAM_CODES:
-        return True
-    if isinstance(error, UserOpenApiError):
-        if error.error_code == "USER_OPEN_API_INVALID_RESPONSE":
-            return True
-        if error.code in UNCERTAIN_UPSTREAM_CODES:
-            return True
-        if error.http_status is not None and (error.http_status >= 500 or error.http_status == 408):
-            return True
-        return False
-    return False
-
-
 __all__ = [
+    "UNCERTAIN_UPSTREAM_CODES",
     "build_stand_in_final_card",
     "build_stand_in_progress_card",
-    "compute_stand_in_card_fingerprint",
-    "extract_stand_in_card_fingerprint_text",
     "is_uncertain_card_delivery_error",
     "prepare_long_plain_answer_for_folding",
 ]

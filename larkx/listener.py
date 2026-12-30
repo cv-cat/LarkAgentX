@@ -85,8 +85,6 @@ class Listener:
         self.cfg.update(new)
         if self.dispatcher and new.get('agent_backend') != old_backend:
             self.dispatcher.backend = get_backend(storage=self.storage, cfg=self.cfg, account_id=self.account_id)
-        if self.openapi_service is not None:
-            self.openapi_service.sync_callback_listener()
         self.log.info('设置已热更新' + (f',agent 后端 {old_backend} -> {new.get("agent_backend")}' if new.get('agent_backend') != old_backend else ''))
 
     async def run(self, auth: LarkAuth=None):

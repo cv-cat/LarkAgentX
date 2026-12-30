@@ -12,8 +12,6 @@ export function UserOpenApiSection({ accountId }: { accountId: string }) {
   const [appSecret, setAppSecret] = useState('')
   const [uat, setUat] = useState('')
   const [refreshToken, setRefreshToken] = useState('')
-  const [callbackListener, setCallbackListener] = useState(false)
-  const [oauthRedirectUri, setOauthRedirectUri] = useState('')
   const [saving, setSaving] = useState(false)
   const [probing, setProbing] = useState(false)
   const [probeCleanup, setProbeCleanup] = useState(true)
@@ -24,8 +22,6 @@ export function UserOpenApiSection({ accountId }: { accountId: string }) {
     setStatus(v)
     setEnabled(v.enabled)
     setDomain(v.domain || 'feishu')
-    setCallbackListener(v.callback_listener.enabled)
-    setOauthRedirectUri(v.oauth_redirect_uri || '')
   }
 
   useEffect(() => {
@@ -41,8 +37,6 @@ export function UserOpenApiSection({ accountId }: { accountId: string }) {
         const body: Record<string, unknown> = {
           enabled,
           domain: domain.trim() || 'feishu',
-          callback_listener_enabled: callbackListener,
-          oauth_redirect_uri: oauthRedirectUri.trim(),
         }
         if (appId.trim()) body.app_id = appId.trim()
         if (appSecret.trim()) body.app_secret = appSecret.trim()
@@ -53,8 +47,6 @@ export function UserOpenApiSection({ accountId }: { accountId: string }) {
         setStatus(next)
         setEnabled(next.enabled)
         setDomain(next.domain)
-        setCallbackListener(next.callback_listener.enabled)
-        setOauthRedirectUri(next.oauth_redirect_uri || '')
         setAppId('')
         setAppSecret('')
         setUat('')
@@ -89,7 +81,6 @@ export function UserOpenApiSection({ accountId }: { accountId: string }) {
         <div className="flex items-center gap-2">
           <Tag>{badgeText}</Tag>
           {status?.source && status.source !== 'none' && <Tag>来源: {status.source}</Tag>}
-          {status?.callback_listener.connected && <Tag>WS 回调已连接</Tag>}
         </div>
         <Button size="sm" variant="ghost" onClick={() => void attempt(load)}>
           <RefreshCw className="size-3.5" />刷新状态
@@ -103,27 +94,16 @@ export function UserOpenApiSection({ accountId }: { accountId: string }) {
           checked={enabled}
           onChange={setEnabled}
         />
-        <SwitchRow
-          title="开启长连接回调监听（card.action.trigger）"
-          hint="需配置自建应用 App ID 与 App Secret，并在开放平台启用长连接事件订阅。"
-          checked={callbackListener}
-          onChange={setCallbackListener}
-        />
       </div>
 
-      <div className="grid gap-4 sm:grid-cols-2">
-        <Field label="开放平台域" hint="填 feishu、lark 或服务端白名单 HTTPS 源；切域会自动清空旧域已存凭据。">
-          <Input value={domain} onChange={(e) => setDomain(e.target.value)} placeholder="feishu" />
-        </Field>
-        <Field label="OAuth Redirect URI（可选）" hint="用于生成 OAuth 授权链接。">
-          <Input value={oauthRedirectUri} onChange={(e) => setOauthRedirectUri(e.target.value)} placeholder="https://example.com/callback" />
-        </Field>
-      </div>
+      <Field label="开放平台域" hint="填 feishu、lark 或服务端白名单 HTTPS 源；切域会自动清空旧域已存凭据。">
+        <Input value={domain} onChange={(e) => setDomain(e.target.value)} placeholder="feishu" />
+      </Field>
 
       <div className="grid gap-4 sm:grid-cols-2">
         <Field
           label="自建应用 App ID（可选）"
-          hint={creds?.app_id_configured ? `已配置（${creds.app_id_masked || '****'}），留空保持不变。` : '用于 OAuth 刷新、CardKit 流式、TAT 群消息回退与回调监听。'}
+          hint={creds?.app_id_configured ? `已配置（${creds.app_id_masked || '****'}），留空保持不变。` : '用于 UAT 自动刷新与群消息 om_ 映射 TAT 回退。'}
         >
           <div className="flex gap-2">
             <Input value={appId} onChange={(e) => setAppId(e.target.value)} placeholder="cli_..." className="font-mono text-small" />
@@ -205,9 +185,6 @@ export function UserOpenApiSection({ accountId }: { accountId: string }) {
             <input type="checkbox" checked={probeCleanup} onChange={(e) => setProbeCleanup(e.target.checked)} />
             探针后自动撤回
           </label>
-          {status && (
-            <span className="text-caption text-fg-3">已记录回调：{status.callback_listener.event_count} 条</span>
-          )}
         </div>
         <Button size="sm" variant="primary" disabled={saving} onClick={() => void save()}>
           {saving ? <Loader2 className="spin size-3.5" /> : <CheckCircle2 className="size-3.5" />}

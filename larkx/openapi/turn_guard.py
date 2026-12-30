@@ -283,9 +283,7 @@ def start_turn_progress_card(
             storage.turn_set_progress(str(turn["turn_id"]), msg_id)
         return msg_id or None
     except Exception as exc:
-        if is_uncertain_card_delivery_error(exc):
-            storage.card_echo_complete(echo_id, in_flight=False)
-        else:
+        if not is_uncertain_card_delivery_error(exc):
             storage.card_echo_complete(echo_id, remove=True)
         logger.debug(f"替身进度卡发送失败（将由终态直接发卡或降级）: {exc}")
         return None
@@ -340,6 +338,17 @@ def assert_stand_in_thread_guard(
     norm_receive_id = _norm_chat_token(receive_id)
     raw_receive_id = str(receive_id or "").strip()
 
+    def _targets_guarded_group() -> bool:
+        return bool(
+            receive_id_type == "chat_id"
+            and raw_receive_id
+            and (
+                (turn_open_chat_id and raw_receive_id == turn_open_chat_id)
+                or (turn_chat_id and norm_receive_id == turn_chat_id)
+                or not turn_open_chat_id
+            )
+        )
+
     if action == "forward":
         if norm_chat_id and turn_chat_id and norm_chat_id == turn_chat_id:
             raise UserOpenApiServiceError(
@@ -350,11 +359,7 @@ def assert_stand_in_thread_guard(
         return reply_in_thread
 
     if action == "send":
-        if receive_id_type == "chat_id" and raw_receive_id and (
-            (turn_open_chat_id and raw_receive_id == turn_open_chat_id)
-            or (turn_chat_id and norm_receive_id == turn_chat_id)
-            or not turn_open_chat_id
-        ):
+        if _targets_guarded_group():
             raise UserOpenApiServiceError(
                 code="USER_OPEN_API_STAND_IN_THREAD_REQUIRED",
                 message="Stand-in card mode forbids sending bare cards to group main chat; reply inside the trigger thread instead",
@@ -373,11 +378,7 @@ def assert_stand_in_thread_guard(
 
     if action == "stream":
         if not has_reply_to:
-            if receive_id_type == "chat_id" and raw_receive_id and (
-                (turn_open_chat_id and raw_receive_id == turn_open_chat_id)
-                or (turn_chat_id and norm_receive_id == turn_chat_id)
-                or not turn_open_chat_id
-            ):
+            if _targets_guarded_group():
                 raise UserOpenApiServiceError(
                     code="USER_OPEN_API_STAND_IN_THREAD_REQUIRED",
                     message="Stand-in card mode forbids bare chat_id streaming into group main chat; use --reply-to with thread reply",
@@ -424,7 +425,6 @@ def deliver_agent_send_as_card(
     card = build_stand_in_final_card(
         answer=text,
         footer=effective_footer,
-        allow_structured_card_block=False,
         forbid_interactive_controls=True,
     )
     if card is None:
@@ -461,7 +461,6 @@ def deliver_agent_send_as_card(
                     continue
                 break
         if last_err is not None and is_uncertain_card_delivery_error(last_err):
-            storage.card_echo_complete(echo_id, in_flight=False)
             return {"delivered": False, "uncertain": True, "error": str(last_err)}
         storage.card_echo_complete(echo_id, remove=True)
         # 确定性 PATCH 失败：尽力撤回残余进度卡后再回退
@@ -501,7 +500,6 @@ def deliver_agent_send_as_card(
         return {"delivered": True, "message_id": msg_id, "via": via}
     except Exception as exc:
         if is_uncertain_card_delivery_error(exc):
-            storage.card_echo_complete(echo_id, in_flight=False)
             return {"delivered": False, "uncertain": True, "error": str(exc)}
         storage.card_echo_complete(echo_id, remove=True)
         return {"delivered": False, "uncertain": False, "fallback_native": True, "error": str(exc)}

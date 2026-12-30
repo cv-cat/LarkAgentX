@@ -8,7 +8,6 @@ import os
 import re
 import threading
 import time
-import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -16,6 +15,7 @@ from typing import Any, Iterator, Mapping, Optional, Sequence
 from urllib.parse import urlparse
 
 from ..locks import FileLock
+from ._shared import write_json_atomic_0600
 
 FEISHU_OPEN_BASE_URL = "https://open.feishu.cn"
 LARK_OPEN_BASE_URL = "https://open.larksuite.com"
@@ -31,24 +31,28 @@ USER_OPEN_API_TOKEN_MAX_LENGTH = 16_384
 _ENV_TRUE = frozenset({"1", "true", "yes", "on"})
 _ENV_FALSE = frozenset({"0", "false", "no", "off"})
 _INT_IP_RE = re.compile(r"^(?:0x[\da-f]+|\d+)(?:\.(?:0x[\da-f]+|\d+))*$", re.IGNORECASE)
+_STRICT_ASCII_LDH_HOST_RE = re.compile(
+    r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$"
+)
+_STORED_SECRET_FIELDS = (
+    "app_id",
+    "app_secret",
+    "user_access_token",
+    "user_access_token_source",
+    "refresh_token",
+    "token_expires_at",
+)
 
 
 def _parse_optional_env_bool(value: Optional[str]) -> Optional[bool]:
     if value is None:
         return None
     trimmed = value.strip().lower()
-    if not trimmed:
-        return None
     if trimmed in _ENV_TRUE:
         return True
     if trimmed in _ENV_FALSE:
         return False
     return None
-
-
-_STRICT_ASCII_LDH_HOST_RE = re.compile(
-    r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$"
-)
 
 
 def _is_disallowed_hostname(raw_hostname: str) -> bool:
@@ -60,30 +64,27 @@ def _is_disallowed_hostname(raw_hostname: str) -> bool:
         return True
     except ValueError:
         pass
-    if _INT_IP_RE.fullmatch(host):
+    if _INT_IP_RE.fullmatch(host) or not _STRICT_ASCII_LDH_HOST_RE.fullmatch(host):
         return True
-    if not _STRICT_ASCII_LDH_HOST_RE.fullmatch(host):
-        return True
-    if (
+    return (
         host == "localhost"
         or host.endswith(".localhost")
         or host.endswith(".local")
         or host.endswith(".internal")
         or host.endswith(".home.arpa")
         or host == "metadata.google.internal"
-    ):
-        return True
-    return False
+    )
 
 
-def normalize_allowed_custom_origin(raw: str) -> Optional[str]:
+def _parse_clean_https_origin(raw: str) -> tuple[Optional[str], Optional[str], Optional[int], Optional[str]]:
+    """解析干净的 https:// 根源，返回 (origin, hostname, port, error_reason)。"""
     trimmed = (raw or "").strip()
     if not trimmed:
-        return None
+        return None, None, None, "empty"
     try:
         parsed = urlparse(trimmed)
     except ValueError:
-        return None
+        return None, None, None, "malformed"
     if (
         parsed.scheme.lower() != "https"
         or not parsed.hostname
@@ -94,17 +95,22 @@ def normalize_allowed_custom_origin(raw: str) -> Optional[str]:
         or parsed.query
         or parsed.fragment
         or parsed.path not in ("", "/")
-        or _is_disallowed_hostname(parsed.hostname)
     ):
-        return None
+        return None, None, None, 'must be a clean https:// origin with pathname "/"'
     try:
         port = parsed.port
     except ValueError:
-        return None
-    host = parsed.hostname.lower()
-    if port is not None and port != 443:
-        return f"https://{host}:{port}"
-    return f"https://{host}"
+        return None, None, None, "invalid port"
+    hostname = parsed.hostname.lower()
+    if _is_disallowed_hostname(hostname):
+        return None, None, None, "IP literals and local/private hostnames are forbidden"
+    origin = f"https://{hostname}:{port}" if (port is not None and port != 443) else f"https://{hostname}"
+    return origin, hostname, port, None
+
+
+def normalize_allowed_custom_origin(raw: str) -> Optional[str]:
+    origin, _, _, _ = _parse_clean_https_origin(raw)
+    return origin
 
 
 def parse_allowed_domains(raw: Optional[str]) -> list[str]:
@@ -130,46 +136,12 @@ def resolve_open_api_base_url(
     if lower == "lark":
         return "lark", LARK_OPEN_BASE_URL
 
-    try:
-        parsed = urlparse(trimmed)
-    except ValueError as exc:
-        raise ValueError(
-            f'Invalid user OpenAPI domain "{trimmed}": use "feishu", "lark", '
-            "an official open platform origin, or an origin allowlisted in "
-            "LARKX_USER_OPENAPI_ALLOWED_DOMAINS"
-        ) from exc
+    origin, hostname, port, err = _parse_clean_https_origin(trimmed)
+    if err or not origin or not hostname:
+        raise ValueError(f'Invalid user OpenAPI domain "{trimmed}": {err}')
 
-    if (
-        parsed.scheme.lower() != "https"
-        or not parsed.hostname
-        or parsed.username is not None
-        or parsed.password is not None
-        or "@" in parsed.netloc
-        or parsed.params
-        or parsed.query
-        or parsed.fragment
-        or parsed.path not in ("", "/")
-    ):
-        raise ValueError(
-            f'Invalid user OpenAPI domain "{trimmed}": must be a clean https:// origin with pathname "/"'
-        )
-
-    try:
-        port = parsed.port
-    except ValueError as exc:
-        raise ValueError(f'Invalid user OpenAPI domain "{trimmed}": invalid port') from exc
-
-    hostname = parsed.hostname.lower()
-    if _is_disallowed_hostname(hostname):
-        raise ValueError(
-            f'Invalid user OpenAPI domain "{trimmed}": IP literals and local/private hostnames are forbidden'
-        )
-
-    origin = f"https://{hostname}:{port}" if (port is not None and port != 443) else f"https://{hostname}"
     allowed_set = {
-        norm
-        for item in allowed_custom_domains
-        if (norm := normalize_allowed_custom_origin(item))
+        norm for item in allowed_custom_domains if (norm := normalize_allowed_custom_origin(item))
     }
     is_official = hostname in OFFICIAL_OPEN_API_HOSTS and (port is None or port == 443)
     if not is_official and origin not in allowed_set:
@@ -181,9 +153,7 @@ def resolve_open_api_base_url(
 
 
 def mask_secret_value(value: Optional[str]) -> Optional[str]:
-    if not value:
-        return None
-    trimmed = value.strip()
+    trimmed = (value or "").strip()
     if not trimmed:
         return None
     if len(trimmed) <= 8:
@@ -209,8 +179,6 @@ class UserOpenApiEnvConfig:
     user_access_token: Optional[str] = None
     refresh_token: Optional[str] = None
     token_file: Optional[str] = None
-    callback_listener_enabled: Optional[bool] = None
-    oauth_redirect_uri: Optional[str] = None
 
 
 @dataclass
@@ -232,13 +200,11 @@ class ResolvedUserOpenApiConfig:
     app_id: Optional[str] = None
     app_secret: Optional[str] = None
     user_access_token: Optional[str] = None
-    user_access_token_source: Optional[str] = None  # "env"|"file"|"stored"|"oauth"|"refreshed"
+    user_access_token_source: Optional[str] = None  # "env"|"file"|"stored"|"refreshed"
     refresh_token: Optional[str] = None
     token_expires_at: Optional[int] = None
     token_file: Optional[str] = None
     token_file_readable: Optional[bool] = None
-    callback_listener_enabled: bool = False
-    oauth_redirect_uri: Optional[str] = None
     secrets: list[str] = field(default_factory=list)
 
 
@@ -254,59 +220,36 @@ def load_user_openapi_env(env: Optional[Mapping[str, str]] = None) -> UserOpenAp
         user_access_token=(src.get("LARKX_USER_OPENAPI_USER_ACCESS_TOKEN") or "").strip() or None,
         refresh_token=(src.get("LARKX_USER_OPENAPI_REFRESH_TOKEN") or "").strip() or None,
         token_file=(src.get("LARKX_USER_OPENAPI_TOKEN_FILE") or "").strip() or None,
-        callback_listener_enabled=_parse_optional_env_bool(src.get("LARKX_USER_OPENAPI_CALLBACK_LISTENER")),
-        oauth_redirect_uri=(src.get("LARKX_USER_OPENAPI_OAUTH_REDIRECT_URI") or "").strip() or None,
     )
 
 
 def read_token_file(file_path: str) -> TokenFileSnapshot:
     try:
-        raw = Path(os.path.expanduser(file_path)).read_text(encoding="utf-8")
-        parsed = json.loads(raw)
+        parsed = json.loads(Path(os.path.expanduser(file_path)).read_text(encoding="utf-8"))
         if not isinstance(parsed, dict):
             return TokenFileSnapshot(readable=False, error="token file must contain a JSON object")
-        token: Optional[str] = None
-        for key in ("userAccessToken", "user_access_token", "access_token", "accessToken"):
-            val = parsed.get(key)
-            if isinstance(val, str) and val.strip():
-                token = val.strip()
-                break
-        refresh: Optional[str] = None
-        for key in ("refreshToken", "refresh_token"):
-            val = parsed.get(key)
-            if isinstance(val, str) and val.strip():
-                refresh = val.strip()
-                break
-        raw_expiry = parsed.get("expiresAt")
-        if raw_expiry is None:
-            raw_expiry = parsed.get("expires_at")
+        token = next(
+            (v.strip() for k in ("userAccessToken", "user_access_token", "access_token", "accessToken")
+             if isinstance((v := parsed.get(k)), str) and v.strip()),
+            None,
+        )
+        refresh = next(
+            (v.strip() for k in ("refreshToken", "refresh_token")
+             if isinstance((v := parsed.get(k)), str) and v.strip()),
+            None,
+        )
+        raw_expiry = parsed.get("expiresAt") if parsed.get("expiresAt") is not None else parsed.get("expires_at")
         expires_at: Optional[int] = None
         if isinstance(raw_expiry, (int, float)) and not isinstance(raw_expiry, bool):
             expires_at = int(raw_expiry) if raw_expiry > 1e12 else int(raw_expiry * 1000)
         elif isinstance(raw_expiry, str) and raw_expiry.strip():
             try:
-                iso = raw_expiry.strip().replace("Z", "+00:00")
-                expires_at = int(datetime.fromisoformat(iso).timestamp() * 1000)
+                expires_at = int(datetime.fromisoformat(raw_expiry.strip().replace("Z", "+00:00")).timestamp() * 1000)
             except ValueError:
                 expires_at = None
-        return TokenFileSnapshot(
-            readable=True,
-            user_access_token=token,
-            refresh_token=refresh,
-            expires_at=expires_at,
-        )
+        return TokenFileSnapshot(readable=True, user_access_token=token, refresh_token=refresh, expires_at=expires_at)
     except Exception as exc:
         return TokenFileSnapshot(readable=False, error=str(exc))
-
-
-_STORED_SECRET_FIELDS = (
-    "app_id",
-    "app_secret",
-    "user_access_token",
-    "user_access_token_source",
-    "refresh_token",
-    "token_expires_at",
-)
 
 
 class UserOpenApiConfigStore:
@@ -352,6 +295,7 @@ class UserOpenApiConfigStore:
             yield
 
     def _read_unlocked(self) -> dict[str, Any]:
+        """宽容读取磁盘配置：忽略历史版本遗留的未知字段，始终剥离 token_file/tokenFile。"""
         if not self.file_path.exists():
             return {}
         try:
@@ -366,33 +310,11 @@ class UserOpenApiConfigStore:
         return cleaned
 
     def _write_atomic_unlocked(self, data: dict[str, Any]) -> dict[str, Any]:
-        self.data_dir.mkdir(parents=True, exist_ok=True)
         stamped = dict(data)
         stamped.pop("token_file", None)
         stamped.pop("tokenFile", None)
         stamped["updated_at"] = int(time.time() * 1000)
-        tmp_path = self.data_dir / f"user_openapi.{os.getpid()}.{uuid.uuid4().hex}.tmp"
-        payload = json.dumps(stamped, ensure_ascii=False, indent=2) + "\n"
-        fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        try:
-            try:
-                os.fchmod(fd, 0o600)
-            except (AttributeError, OSError):
-                pass
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(payload)
-                fh.flush()
-        except Exception:
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-            raise
-        os.replace(str(tmp_path), str(self.file_path))
-        try:
-            os.chmod(str(self.file_path), 0o600)
-        except OSError:
-            pass
+        write_json_atomic_0600(self.file_path, stamped)
         return stamped
 
     def load(self) -> dict[str, Any]:
@@ -438,7 +360,7 @@ class UserOpenApiConfigStore:
             if "enabled" in update and update["enabled"] is not None:
                 nxt["enabled"] = bool(update["enabled"])
 
-            for field_name in ("app_id", "app_secret", "refresh_token", "oauth_redirect_uri"):
+            for field_name in ("app_id", "app_secret", "refresh_token"):
                 if field_name in update and update[field_name] is not None:
                     val = str(update[field_name]).strip()
                     if val == "":
@@ -449,16 +371,12 @@ class UserOpenApiConfigStore:
             if "user_access_token" in update and update["user_access_token"] is not None:
                 val = str(update["user_access_token"]).strip()
                 if val == "":
-                    nxt.pop("user_access_token", None)
-                    nxt.pop("user_access_token_source", None)
-                    nxt.pop("token_expires_at", None)
+                    for k in ("user_access_token", "user_access_token_source", "token_expires_at"):
+                        nxt.pop(k, None)
                 else:
                     nxt["user_access_token"] = val
                     nxt["user_access_token_source"] = "stored"
                     nxt.pop("token_expires_at", None)
-
-            if "callback_listener_enabled" in update and update["callback_listener_enabled"] is not None:
-                nxt["callback_listener_enabled"] = bool(update["callback_listener_enabled"])
 
             return self._write_atomic_unlocked(nxt)
 
@@ -471,8 +389,7 @@ class UserOpenApiConfigStore:
         source: str = "refreshed",
     ) -> dict[str, Any]:
         with self._locked():
-            current = self._read_unlocked()
-            nxt = dict(current)
+            nxt = dict(self._read_unlocked())
             nxt["user_access_token"] = user_access_token
             nxt["user_access_token_source"] = source
             if refresh_token:
@@ -486,7 +403,7 @@ def resolve_user_openapi_config(
     env: UserOpenApiEnvConfig,
     stored: Mapping[str, Any],
 ) -> ResolvedUserOpenApiConfig:
-    """合并 env 与持久化配置。严格默认 enabled=False；stored 域名与 env 不同时禁继承 env 密钥。"""
+    """合并 env 与持久化配置。严格默认 enabled=False；stored 域名与 env 不同时禁继承 env 密钥；静默忽略未知旧键。"""
     allowed_custom = list(env.allowed_domains)
     enabled = (
         bool(stored["enabled"])
@@ -499,8 +416,7 @@ def resolve_user_openapi_config(
     except ValueError:
         env_domain, env_base = "feishu", FEISHU_OPEN_BASE_URL
 
-    domain = env_domain
-    base_url = env_base
+    domain, base_url = env_domain, env_base
     invalid_stored_domain = False
     stored_domain = stored.get("domain")
     if isinstance(stored_domain, str) and stored_domain.strip():
@@ -508,21 +424,12 @@ def resolve_user_openapi_config(
             domain, base_url = resolve_open_api_base_url(stored_domain, allowed_custom)
         except ValueError:
             invalid_stored_domain = True
-            domain, base_url = env_domain, env_base
 
     domain_differs = invalid_stored_domain or (bool(stored_domain) and (base_url != env_base))
-
     app_id = stored.get("app_id") or (None if domain_differs else env.app_id)
     app_secret = stored.get("app_secret") or (None if domain_differs else env.app_secret)
     token_file = None if domain_differs else env.token_file
-    callback_listener_enabled = (
-        bool(stored["callback_listener_enabled"])
-        if "callback_listener_enabled" in stored and stored["callback_listener_enabled"] is not None
-        else (bool(env.callback_listener_enabled) if env.callback_listener_enabled is not None else False)
-    )
-    oauth_redirect_uri = stored.get("oauth_redirect_uri") or env.oauth_redirect_uri
-
-    file_snapshot: Optional[TokenFileSnapshot] = read_token_file(token_file) if token_file else None
+    file_snapshot = read_token_file(token_file) if token_file else None
 
     user_access_token: Optional[str] = None
     user_access_token_source: Optional[str] = None
@@ -532,11 +439,8 @@ def resolve_user_openapi_config(
         user_access_token = str(stored["user_access_token"])
         user_access_token_source = str(stored.get("user_access_token_source") or "stored")
         raw_exp = stored.get("token_expires_at")
-        token_expires_at = (
-            int(raw_exp)
-            if isinstance(raw_exp, (int, float)) and not isinstance(raw_exp, bool)
-            else None
-        )
+        if isinstance(raw_exp, (int, float)) and not isinstance(raw_exp, bool):
+            token_expires_at = int(raw_exp)
     elif file_snapshot and file_snapshot.user_access_token:
         user_access_token = file_snapshot.user_access_token
         user_access_token_source = "file"
@@ -551,7 +455,7 @@ def resolve_user_openapi_config(
         or (None if domain_differs else env.refresh_token)
     )
 
-    has_env = any([
+    has_env = any((
         env.enabled is not None,
         bool(env.domain),
         bool(env.allowed_domains),
@@ -560,19 +464,15 @@ def resolve_user_openapi_config(
         bool(env.user_access_token),
         bool(env.refresh_token),
         bool(env.token_file),
-        env.callback_listener_enabled is not None,
-        bool(env.oauth_redirect_uri),
-    ])
-    has_stored = any([
+    ))
+    has_stored = any((
         stored.get("enabled") is not None,
         bool(stored.get("domain")),
         bool(stored.get("app_id")),
         bool(stored.get("app_secret")),
         bool(stored.get("user_access_token")),
         bool(stored.get("refresh_token")),
-        stored.get("callback_listener_enabled") is not None,
-        bool(stored.get("oauth_redirect_uri")),
-    ])
+    ))
     source = "mixed" if (has_env and has_stored) else ("stored" if has_stored else ("env" if has_env else "none"))
     secrets = [s for s in (app_secret, user_access_token, refresh_token) if isinstance(s, str) and s]
 
@@ -590,8 +490,6 @@ def resolve_user_openapi_config(
         token_expires_at=token_expires_at,
         token_file=token_file,
         token_file_readable=file_snapshot.readable if file_snapshot is not None else None,
-        callback_listener_enabled=callback_listener_enabled,
-        oauth_redirect_uri=str(oauth_redirect_uri) if oauth_redirect_uri else None,
         secrets=secrets,
     )
 
@@ -602,8 +500,7 @@ def build_status_view(
 ) -> dict[str, Any]:
     """构造完全脱敏的状态视图（绝不回传明文密钥或令牌）。"""
     can_refresh = bool(resolved.refresh_token and resolved.app_id and resolved.app_secret)
-    has_token = bool(resolved.user_access_token) or can_refresh
-    ready = resolved.enabled and has_token
+    ready = resolved.enabled and (bool(resolved.user_access_token) or can_refresh)
     has_app_creds = bool(resolved.app_id and resolved.app_secret)
 
     credentials: dict[str, Any] = {
@@ -625,14 +522,6 @@ def build_status_view(
     if resolved.token_expires_at is not None:
         credentials["token_expires_at"] = resolved.token_expires_at
 
-    cb_listener: dict[str, Any] = {
-        "enabled": resolved.callback_listener_enabled,
-        "connected": bool(runtime.get("callback_connected", False)),
-        "event_count": int(runtime.get("callback_event_count", 0)),
-    }
-    if runtime.get("callback_last_error"):
-        cb_listener["last_error"] = str(runtime["callback_last_error"])
-
     gml_raw = runtime.get("group_message_lookup") or {}
     group_lookup: dict[str, Any] = {
         "tat_fallback_available": has_app_creds,
@@ -652,15 +541,10 @@ def build_status_view(
         "credentials": credentials,
         "capabilities": {
             "send_as_user": ready,
-            "cardkit_streaming": ready and has_app_creds,
-            "callback_listener": resolved.enabled and resolved.callback_listener_enabled and has_app_creds,
-            "oauth_helper": has_app_creds,
+            "patch_streaming": ready,
         },
-        "callback_listener": cb_listener,
         "group_message_lookup": group_lookup,
     }
-    if resolved.oauth_redirect_uri:
-        view["oauth_redirect_uri"] = resolved.oauth_redirect_uri
     if runtime.get("last_error"):
         view["last_error"] = str(runtime["last_error"])
     return view

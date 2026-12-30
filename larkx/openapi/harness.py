@@ -12,7 +12,6 @@ from .builders import (
     CardJsonObject,
     build_button_row,
     build_footer_element,
-    build_send_as_user_card_preset,
 )
 from .schemas import is_valid_card_http_url
 
@@ -79,7 +78,7 @@ _COLON_GLUED_FENCE_RE = re.compile(
     r"bash|sh|zsh|shell|python|py|javascript|js|typescript|ts|json|yaml|yml|"
     r"sql|go|golang|rust|rs|java|cpp|c\+\+|c|html|css|xml|toml|ini|diff|"
     r"markdown|md|text|txt|powershell|ps1|ruby|rb|php|kotlin|kt|swift|"
-    r"vega-lite|open-lark-card"
+    r"vega-lite"
     r")?([ \t]*(?:\n|$))",
     re.IGNORECASE,
 )
@@ -127,10 +126,6 @@ _TRAILING_STRONG_PUNCT_RE = re.compile(
 )
 _LEADING_STRONG_PUNCT_RE = re.compile(
     r"([^\s\n*])\*\*([（(「『【《])([^*\n]+?)([）)」』】》])?\*\*"
-)
-_STRUCTURED_CARD_BLOCK_RE = re.compile(
-    r"^[ \t]{0,3}`{3,}open-lark-card[ \t]*\n([\s\S]*?)^[ \t]{0,3}`{3,}[ \t]*$",
-    re.IGNORECASE | re.MULTILINE,
 )
 
 
@@ -183,34 +178,8 @@ def find_markdown_literal_ranges(text: str) -> list[tuple[int, int]]:
                 i = next_pos
                 continue
 
-        # Scan inline code spans within this line
-        pos = line_start
-        while pos < line_end:
-            if text[pos] == "`":
-                tick_end = pos
-                while tick_end < line_end and text[tick_end] == "`":
-                    tick_end += 1
-                tick_count = tick_end - pos
-                ticks = "`" * tick_count
-                search_from = tick_end
-                found = -1
-                while search_from < line_end:
-                    cand = text.find(ticks, search_from, line_end)
-                    if cand == -1:
-                        break
-                    before_ok = cand == tick_end or text[cand - 1] != "`"
-                    after_ok = cand + tick_count >= line_end or text[cand + tick_count] != "`"
-                    if before_ok and after_ok:
-                        found = cand
-                        break
-                    search_from = cand + 1
-                if found != -1:
-                    ranges.append((pos, found + tick_count))
-                    pos = found + tick_count
-                    continue
-                pos = tick_end
-            else:
-                pos += 1
+        for s_off, e_off in _inline_code_spans_in_line(line):
+            ranges.append((line_start + s_off, line_start + e_off))
         i = next_pos
 
     if in_fence:
@@ -1217,14 +1186,6 @@ def _build_collapsible_panel_element(title: str, inner_elements: list[CardJsonOb
     }
 
 
-def _extract_structured_card_block(text: str) -> tuple[Optional[str], str]:
-    m = _STRUCTURED_CARD_BLOCK_RE.search(text)
-    if not m:
-        return None, text
-    stripped = f"{text[:m.start()]}\n{text[m.end():]}".strip()
-    return m.group(1).strip(), stripped
-
-
 # ---------------------------------------------------------------------------
 # Layer 3: Budget, Element Count & Offline Validator
 # ---------------------------------------------------------------------------
@@ -1291,50 +1252,20 @@ def lint_send_as_user_card(
     diagnostics: list[dict[str, Any]] = []
 
     if isinstance(card.get("elements"), list):
-        diagnostics.append(
-            _diag(
-                "error",
-                "SCHEMA_1_TOP_LEVEL_ELEMENTS",
-                'Schema 2.0 forbids top-level "elements" (triggers Feishu 200861); place elements under "body.elements"',
-                path="elements",
-            )
-        )
+        diagnostics.append(_diag("error", "SCHEMA_1_TOP_LEVEL_ELEMENTS", 'Schema 2.0 forbids top-level "elements" (triggers Feishu 200861); place elements under "body.elements"', path="elements"))
 
     cfg = card.get("config")
     if isinstance(cfg, Mapping) and "wide_screen_mode" in cfg:
-        diagnostics.append(
-            _diag(
-                "error",
-                "SCHEMA_1_WIDE_SCREEN_MODE",
-                'Schema 2.0 deprecates "config.wide_screen_mode"; use "config.width_mode" instead',
-                path="config.wide_screen_mode",
-            )
-        )
+        diagnostics.append(_diag("error", "SCHEMA_1_WIDE_SCREEN_MODE", 'Schema 2.0 deprecates "config.wide_screen_mode"; use "config.width_mode" instead', path="config.wide_screen_mode"))
 
     def check_url(val: Any, url_path: str) -> None:
-        if not isinstance(val, str):
-            return
-        if not is_valid_card_http_url(val):
-            diagnostics.append(
-                _diag(
-                    "error",
-                    "INVALID_CARD_URL",
-                    "URL must be a plain http:// or https:// address (not a Markdown link or pseudo-protocol)",
-                    path=url_path,
-                )
-            )
+        if isinstance(val, str) and not is_valid_card_http_url(val):
+            diagnostics.append(_diag("error", "INVALID_CARD_URL", "URL must be a plain http:// or https:// address (not a Markdown link or pseudo-protocol)", path=url_path))
 
     def walk(node: Any, node_path: str, inside_opaque: bool = False, container_tag: Optional[str] = None) -> None:
         if isinstance(node, str):
             if not inside_opaque and re.search(r"<at\s+user_id\s*=", node, re.IGNORECASE):
-                diagnostics.append(
-                    _diag(
-                        "warning",
-                        "AT_TAG_USE_ID_IN_CARD",
-                        'Interactive cards use "<at id=ou_xxx></at>", not "<at user_id=...>"',
-                        path=node_path,
-                    )
-                )
+                diagnostics.append(_diag("warning", "AT_TAG_USE_ID_IN_CARD", 'Interactive cards use "<at id=ou_xxx></at>", not "<at user_id=...>"', path=node_path))
             return
         if isinstance(node, list):
             for idx, item in enumerate(node):
@@ -1344,89 +1275,39 @@ def lint_send_as_user_card(
             return
 
         tag = node.get("tag") if isinstance(node.get("tag"), str) else None
-
         if tag == "table" and container_tag:
-            diagnostics.append(
-                _diag(
-                    "error",
-                    "TABLE_NESTED_IN_CONTAINER",
-                    f'Feishu Card JSON 2.0 forbids nesting tag "table" inside "{container_tag}" '
-                    "(must be a direct child of body.elements)",
-                    path=node_path,
-                )
-            )
-
+            diagnostics.append(_diag("error", "TABLE_NESTED_IN_CONTAINER", f'Feishu Card JSON 2.0 forbids nesting tag "table" inside "{container_tag}" (must be a direct child of body.elements)', path=node_path))
         if tag == "action":
-            diagnostics.append(
-                _diag(
-                    "error",
-                    "SCHEMA_1_ACTION_TAG",
-                    'Schema 2.0 forbids legacy tag "action" (triggers Feishu 200861); use "column_set" + "button" instead',
-                    path=f"{node_path}.tag",
-                )
-            )
+            diagnostics.append(_diag("error", "SCHEMA_1_ACTION_TAG", 'Schema 2.0 forbids legacy tag "action" (triggers Feishu 200861); use "column_set" + "button" instead', path=f"{node_path}.tag"))
 
         if forbid_interactive_controls:
             if tag and tag in INTERACTIVE_TAGS:
-                diagnostics.append(
-                    _diag(
-                        "error",
-                        "FORBIDDEN_INTERACTIVE_CONTROL",
-                        f'Interactive component "{tag}" is forbidden in {mode} mode',
-                        path=node_path,
-                    )
-                )
+                diagnostics.append(_diag("error", "FORBIDDEN_INTERACTIVE_CONTROL", f'Interactive component "{tag}" is forbidden in {mode} mode', path=node_path))
             if "form_action_type" in node:
-                diagnostics.append(
-                    _diag(
-                        "error",
-                        "FORBIDDEN_INTERACTIVE_CONTROL",
-                        f"Form action controls are forbidden in {mode} mode",
-                        path=f"{node_path}.form_action_type",
-                    )
-                )
+                diagnostics.append(_diag("error", "FORBIDDEN_INTERACTIVE_CONTROL", f"Form action controls are forbidden in {mode} mode", path=f"{node_path}.form_action_type"))
             if isinstance(node.get("behaviors"), list):
                 for b_idx, beh in enumerate(node["behaviors"]):
                     if isinstance(beh, Mapping) and beh.get("type") == "callback":
-                        diagnostics.append(
-                            _diag(
-                                "error",
-                                "FORBIDDEN_CALLBACK_BEHAVIOR",
-                                f"Callback button behaviors are forbidden in {mode} mode",
-                                path=f"{node_path}.behaviors[{b_idx}]",
-                            )
-                        )
+                        diagnostics.append(_diag("error", "FORBIDDEN_CALLBACK_BEHAVIOR", f"Callback button behaviors are forbidden in {mode} mode", path=f"{node_path}.behaviors[{b_idx}]"))
 
         if tag == "table":
             cols = node.get("columns") if isinstance(node.get("columns"), list) else []
             col_names = {str(c.get("name")) for c in cols if isinstance(c, Mapping) and isinstance(c.get("name"), str) and c.get("name")}
-            rows = node.get("rows") if isinstance(node.get("rows"), list) else []
-            for r_idx, row in enumerate(rows):
+            for r_idx, row in enumerate(node.get("rows") if isinstance(node.get("rows"), list) else []):
                 if not isinstance(row, Mapping):
                     continue
                 for key in row.keys():
                     if key not in col_names:
-                        diagnostics.append(
-                            _diag(
-                                "error",
-                                "TABLE_UNDECLARED_ROW_KEY",
-                                f'Table row key "{key}" is not declared in columns (triggers Feishu 200914/200915)',
-                                path=f"{node_path}.rows[{r_idx}].{key}",
-                            )
-                        )
+                        diagnostics.append(_diag("error", "TABLE_UNDECLARED_ROW_KEY", f'Table row key "{key}" is not declared in columns (triggers Feishu 200914/200915)', path=f"{node_path}.rows[{r_idx}].{key}"))
 
         if tag == "chart":
             spec = node.get("chart_spec")
             if not isinstance(spec, Mapping):
-                diagnostics.append(
-                    _diag("error", "INVALID_CHART_SPEC", "chart component requires an object chart_spec", path=f"{node_path}.chart_spec")
-                )
+                diagnostics.append(_diag("error", "INVALID_CHART_SPEC", "chart component requires an object chart_spec", path=f"{node_path}.chart_spec"))
             else:
                 forb = find_forbidden_chart_key(spec, f"{node_path}.chart_spec")
                 if forb:
-                    diagnostics.append(
-                        _diag("error", "CHART_FORBIDDEN_FIELD", f'chart_spec contains disallowed field "{forb}"', path=forb)
-                    )
+                    diagnostics.append(_diag("error", "CHART_FORBIDDEN_FIELD", f'chart_spec contains disallowed field "{forb}"', path=forb))
 
         # URL checks on known URL fields outside opaque data
         if not inside_opaque:
@@ -1461,30 +1342,12 @@ def validate_send_as_user_card(
     budget = max(1_000, max_bytes - reserve_bytes)
     fits = outer_bytes <= budget
     if not fits:
-        diagnostics.append(
-            _diag(
-                "error",
-                "CARD_EXCEEDS_BYTE_BUDGET",
-                f"Outer card request is {outer_bytes} bytes, exceeding budget {budget} bytes (max {max_bytes})",
-            )
-        )
+        diagnostics.append(_diag("error", "CARD_EXCEEDS_BYTE_BUDGET", f"Outer card request is {outer_bytes} bytes, exceeding budget {budget} bytes (max {max_bytes})"))
     counts = count_card_elements(card)
     if counts["element_count"] > CARD_MAX_ELEMENTS:
-        diagnostics.append(
-            _diag(
-                "error",
-                "CARD_EXCEEDS_ELEMENT_LIMIT",
-                f"Card has {counts['element_count']} elements (max {CARD_MAX_ELEMENTS})",
-            )
-        )
+        diagnostics.append(_diag("error", "CARD_EXCEEDS_ELEMENT_LIMIT", f"Card has {counts['element_count']} elements (max {CARD_MAX_ELEMENTS})"))
     if counts["tables"] > GENERAL_MAX_TABLES:
-        diagnostics.append(
-            _diag(
-                "warning",
-                "CARD_TOO_MANY_TABLES",
-                f"Card has {counts['tables']} native tables (Feishu max is {GENERAL_MAX_TABLES})",
-            )
-        )
+        diagnostics.append(_diag("warning", "CARD_TOO_MANY_TABLES", f"Card has {counts['tables']} native tables (Feishu max is {GENERAL_MAX_TABLES})"))
     has_error = any(d.get("severity") == "error" for d in diagnostics)
     return {
         "valid": not has_error,
@@ -1513,86 +1376,15 @@ def compile_markdown_to_card(
     header_template: Optional[str] = None,
     footer: Optional[str] = None,
     buttons: Optional[Sequence[Mapping[str, Any]]] = None,
-    allow_structured_card_block: bool = False,
-    structured_card_validator: Optional[Callable[[Any], Optional[Mapping[str, Any]]]] = None,
     forbid_interactive_controls: bool = False,
     max_bytes: int = CARD_OUTER_REQUEST_MAX_BYTES,
     reserve_bytes: int = 0,
 ) -> dict[str, Any]:
     diagnostics: list[dict[str, Any]] = []
     degraded = False
-    working_markdown = raw_markdown or ""
 
-    # 1. Optional ```open-lark-card structured preset block
-    if allow_structured_card_block:
-        raw_json, stripped_text = _extract_structured_card_block(working_markdown)
-        if raw_json is not None:
-            structured_card: Optional[CardJsonObject] = None
-            try:
-                parsed = json.loads(raw_json)
-                if structured_card_validator:
-                    valid_preset = structured_card_validator(parsed)
-                    if valid_preset is not None:
-                        structured_card = build_send_as_user_card_preset(valid_preset)
-                elif isinstance(parsed, Mapping) and isinstance(parsed.get("kind"), str):
-                    structured_card = build_send_as_user_card_preset(parsed)
-            except Exception as exc:
-                diagnostics.append(
-                    _diag(
-                        "warning",
-                        "STRUCTURED_CARD_FALLBACK",
-                        f"Invalid open-lark-card block ({exc}); fell back to Markdown compiler",
-                    )
-                )
-
-            if structured_card is not None:
-                footer_el = build_footer_element(footer)
-                if footer_el:
-                    body = structured_card.get("body")
-                    if isinstance(body, dict) and isinstance(body.get("elements"), list):
-                        trimmed_footer = (footer or "").strip()
-                        has_footer = any(
-                            isinstance(el, Mapping)
-                            and el.get("tag") == "markdown"
-                            and isinstance(el.get("content"), str)
-                            and trimmed_footer in el["content"]
-                            for el in body["elements"]
-                        )
-                        if not has_footer:
-                            body["elements"].extend([{"tag": "hr"}, footer_el])
-                validated = validate_send_as_user_card(
-                    structured_card,
-                    mode=mode,
-                    forbid_interactive_controls=forbid_interactive_controls,
-                    max_bytes=max_bytes,
-                    reserve_bytes=reserve_bytes,
-                    prior_diagnostics=diagnostics,
-                )
-                if validated["valid"]:
-                    return validated
-                for d in validated["diagnostics"]:
-                    if d.get("severity") == "error":
-                        diagnostics.append({**d, "severity": "warning"})
-                diagnostics.append(
-                    _diag(
-                        "warning",
-                        "STRUCTURED_CARD_FALLBACK",
-                        "open-lark-card block failed validation or policy; fell back to Markdown compiler",
-                    )
-                )
-            elif not any(d.get("code") == "STRUCTURED_CARD_FALLBACK" for d in diagnostics):
-                diagnostics.append(
-                    _diag(
-                        "warning",
-                        "STRUCTURED_CARD_FALLBACK",
-                        "open-lark-card block did not match a valid preset; fell back to Markdown compiler",
-                    )
-                )
-            degraded = True
-            working_markdown = stripped_text or raw_markdown
-
-    # 2. Sanitize & 5 Feishu auto-repairs
-    repaired_text, repair_diags = repair_card_markdown_pipeline(working_markdown, mode=mode, footer=footer)
+    # 1. Sanitize & 5 Feishu auto-repairs
+    repaired_text, repair_diags = repair_card_markdown_pipeline(raw_markdown or "", mode=mode, footer=footer)
     diagnostics.extend(repair_diags)
     blocks = parse_markdown_blocks(repaired_text)
 
@@ -1673,43 +1465,19 @@ def compile_markdown_to_card(
         nonlocal table_count, degraded
         if inside_container:
             degraded = True
-            diagnostics.append(
-                _diag(
-                    "info",
-                    "TABLE_DEGRADED_IN_CONTAINER",
-                    "Table inside collapsible_panel degraded to numbered list (Feishu Card JSON 2.0 forbids nested native table)",
-                )
-            )
+            diagnostics.append(_diag("info", "TABLE_DEGRADED_IN_CONTAINER", "Table inside collapsible_panel degraded to numbered list (Feishu Card JSON 2.0 forbids nested native table)"))
             return _degrade_table_to_numbered_list(table)
-        col_count = len(table.headers)
-        row_count = len(table.rows)
+        col_count, row_count = len(table.headers), len(table.rows)
         if mode == "stand-in":
-            if (
-                table_count >= STAND_IN_MAX_TABLES
-                or col_count > STAND_IN_MAX_TABLE_COLS
-                or row_count == 0
-                or row_count > STAND_IN_MAX_TABLE_ROWS
-            ):
+            if table_count >= STAND_IN_MAX_TABLES or col_count > STAND_IN_MAX_TABLE_COLS or row_count == 0 or row_count > STAND_IN_MAX_TABLE_ROWS:
                 degraded = True
-                diagnostics.append(
-                    _diag(
-                        "info",
-                        "TABLE_DEGRADED_TO_LIST",
-                        f"Stand-in table ({col_count} cols, {row_count} rows, #{table_count + 1}) exceeded stand-in limits; converted to numbered list",
-                    )
-                )
+                diagnostics.append(_diag("info", "TABLE_DEGRADED_TO_LIST", f"Stand-in table ({col_count} cols, {row_count} rows, #{table_count + 1}) exceeded stand-in limits; converted to numbered list"))
                 return _degrade_table_to_numbered_list(table)
             table_count += 1
             return _build_native_table_element(table)
         if table_count >= GENERAL_MAX_TABLES:
             degraded = True
-            diagnostics.append(
-                _diag(
-                    "info",
-                    "TABLE_LIMIT_DEGRADED",
-                    f"Table #{table_count + 1} exceeded max {GENERAL_MAX_TABLES} native tables; degraded to plain_text div",
-                )
-            )
+            diagnostics.append(_diag("info", "TABLE_LIMIT_DEGRADED", f"Table #{table_count + 1} exceeded max {GENERAL_MAX_TABLES} native tables; degraded to plain_text div"))
             return _degrade_table_to_plain_div(table)
         table_count += 1
         return _build_native_table_element(table)
@@ -1845,56 +1613,21 @@ def compile_markdown_to_card(
             break
         pick.stage += 1
         degraded = True
-        if pick.stage == 1:
+        if pick.stage in (1, 2):
+            row_limit = 50 if pick.stage == 1 else 10
             fb_el, used_table = render_chart_fallback(
-                pick.rows[:50],
-                pick.columns,
-                pick.title,
-                pick.in_container,
-                replacing_table=pick.is_table,
+                pick.rows[:row_limit], pick.columns, pick.title, pick.in_container, replacing_table=pick.is_table
             )
             pick.is_table = used_table
             pick.container[pick.element_index] = fb_el
-            diagnostics.append(
-                _diag(
-                    "warning",
-                    "CHART_DEGRADED_STAGE_1",
-                    "Chart exceeded 30 KB budget; degraded to 50-row fallback (Stage 1)",
-                )
-            )
-        elif pick.stage == 2:
-            fb_el, used_table = render_chart_fallback(
-                pick.rows[:10],
-                pick.columns,
-                pick.title,
-                pick.in_container,
-                replacing_table=pick.is_table,
-            )
-            pick.is_table = used_table
-            pick.container[pick.element_index] = fb_el
-            diagnostics.append(
-                _diag(
-                    "warning",
-                    "CHART_DEGRADED_STAGE_2",
-                    "Chart still exceeded 30 KB budget; degraded to 10-row fallback (Stage 2)",
-                )
-            )
+            diagnostics.append(_diag("warning", f"CHART_DEGRADED_STAGE_{pick.stage}", f"Chart exceeded 30 KB budget; degraded to {row_limit}-row fallback (Stage {pick.stage})"))
         else:
             if pick.is_table:
                 table_count = max(0, table_count - 1)
                 pick.is_table = False
             label = f"图表「{pick.title}」" if pick.title else "图表"
-            pick.container[pick.element_index] = {
-                "tag": "markdown",
-                "content": f"<font color='grey'>[{label}因超出 30 KB 预算已降级省略]</font>",
-            }
-            diagnostics.append(
-                _diag(
-                    "warning",
-                    "CHART_DEGRADED_STAGE_3",
-                    "Chart still exceeded 30 KB budget; degraded to text notice (Stage 3)",
-                )
-            )
+            pick.container[pick.element_index] = {"tag": "markdown", "content": f"<font color='grey'>[{label}因超出 30 KB 预算已降级省略]</font>"}
+            diagnostics.append(_diag("warning", "CHART_DEGRADED_STAGE_3", "Chart still exceeded 30 KB budget; degraded to text notice (Stage 3)"))
         card = build_card_obj()
 
     return validate_send_as_user_card(
