@@ -4,6 +4,28 @@ import time
 from pathlib import Path
 
 
+def ensure_private_dir(path: Path) -> None:
+    """逐级以 0o700 创建缺失私有目录并显式校验权限（无 0o777 窗口，不动已有共享祖先目录）。"""
+    if os.name == 'nt':
+        path.mkdir(parents=True, exist_ok=True)
+        return
+    missing = []
+    cur = path
+    while not cur.exists() and cur != cur.parent:
+        missing.append(cur)
+        cur = cur.parent
+    for part in reversed(missing):
+        created = False
+        try:
+            os.mkdir(str(part), 0o700)
+            created = True
+        except FileExistsError:
+            if not part.is_dir():
+                raise
+        if created:
+            os.chmod(str(part), 0o700)
+
+
 class FileLock:
     def __init__(self, path: Path):
         self.path = Path(path)
@@ -11,8 +33,18 @@ class FileLock:
 
     def acquire(self) -> bool:
         """拿不到立刻返回 False。"""
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        fh = open(self.path, 'a+')
+        ensure_private_dir(self.path.parent)
+        if os.name == 'nt':
+            fh = open(self.path, 'a+')
+        else:
+            flags = os.O_CREAT | os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0)
+            fd = os.open(str(self.path), flags, 0o600)
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                os.close(fd)
+                raise
+            fh = os.fdopen(fd, 'r+')
         try:
             if os.name == 'nt':
                 import msvcrt

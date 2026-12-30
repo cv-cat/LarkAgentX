@@ -1,3 +1,4 @@
+import contextlib
 import json
 from datetime import datetime
 from sqlalchemy import and_, create_engine, desc, event, exists, func, or_
@@ -437,16 +438,27 @@ class Storage:
         finally:
             s.close()
 
-    def get_message_by_id(self, msg_id: str, chat_id: str = None):
-        """按消息 id 查找单条本地消息记录。"""
+    @contextlib.contextmanager
+    def _session(self, commit: bool = False):
         s = self.Session()
         try:
+            yield s
+            if commit:
+                s.commit()
+        except Exception:
+            if commit:
+                s.rollback()
+            raise
+        finally:
+            s.close()
+
+    def get_message_by_id(self, msg_id: str, chat_id: str = None):
+        """按消息 id 查找单条本地消息记录。"""
+        with self._session() as s:
             q = s.query(Message).filter(Message.msg_id == str(msg_id))
             if chat_id:
                 q = q.filter(Message.chat_id == str(chat_id))
             return q.order_by(desc(Message.position), desc(Message.id)).first()
-        finally:
-            s.close()
 
     # ---- send_as_user 卡片跨进程回显账本 ----
     def card_echo_register(
@@ -463,8 +475,7 @@ class Storage:
         now = int(now_ts if now_ts is not None else datetime.now().timestamp())
         # 纯图表空正文绝不写入空串指纹
         clean_fp = (fingerprint or '').strip()
-        s = self.Session()
-        try:
+        with self._session(commit=True) as s:
             # 清理已过期且未绑定数字 ID 的陈旧记录
             s.query(CardEcho).filter(
                 CardEcho.expires_at > 0,
@@ -483,13 +494,8 @@ class Storage:
                 expires_at=now + max(2100, int(ttl_s)),
             )
             s.add(row)
-            s.commit()
+            s.flush()
             return row.id
-        except Exception:
-            s.rollback()
-            raise
-        finally:
-            s.close()
 
     def card_echo_complete(
         self,
@@ -499,8 +505,7 @@ class Storage:
         in_flight: bool = False,
         remove: bool = False,
     ):
-        s = self.Session()
-        try:
+        with self._session(commit=True) as s:
             if remove:
                 s.query(CardEcho).filter(CardEcho.id == int(echo_id)).delete()
             else:
@@ -508,26 +513,20 @@ class Storage:
                 if om_id:
                     updates['om_id'] = str(om_id)[:64]
                 s.query(CardEcho).filter(CardEcho.id == int(echo_id)).update(updates)
-            s.commit()
-        finally:
-            s.close()
 
-    def card_echo_has_in_flight(self, chat_id: str, now_ts: int = None) -> bool:
+    def card_echo_has_in_flight(self, chat_id: str, now_ts: int = None, ttl_s: int = 30) -> bool:
         now = int(now_ts if now_ts is not None else datetime.now().timestamp())
-        s = self.Session()
-        try:
+        with self._session() as s:
             return (
                 s.query(CardEcho.id)
                 .filter(
                     CardEcho.chat_id.in_([str(chat_id), '*']),
                     CardEcho.in_flight == 1,
-                    CardEcho.created_at >= now - 60,
+                    CardEcho.created_at >= now - max(1, int(ttl_s)),
                 )
                 .first()
                 is not None
             )
-        finally:
-            s.close()
 
     def card_echo_match_and_promote(
         self,
@@ -544,15 +543,10 @@ class Storage:
         fp_clean = (fingerprint or '').strip()
         num_id = str(numeric_msg_id or '').strip()
         chat_s = str(chat_id)
-        s = self.Session()
-        try:
+        with self._session(commit=True) as s:
             # 1. 已永久提升过的数字消息 ID 直接精确命中（仅负责幂等重放，绝不参与其他新消息匹配）
             if num_id:
-                existing = (
-                    s.query(CardEcho)
-                    .filter(CardEcho.chat_id == chat_s, CardEcho.numeric_msg_id == num_id)
-                    .first()
-                )
+                existing = s.query(CardEcho).filter(CardEcho.chat_id == chat_s, CardEcho.numeric_msg_id == num_id).first()
                 if existing is not None:
                     return {'id': existing.id, 'om_id': existing.om_id, 'via': 'numeric_id'}
 
@@ -569,11 +563,8 @@ class Storage:
                 .limit(200)
                 .all()
             )
-            # 精确 chat_id 优先于通配符 '*'
             ordered = sorted(active, key=lambda r: (0 if r.chat_id == chat_s else 1, -r.id))
-            matched = None
-            via = ''
-            # 2. 优先匹配 uuid / cid 尾缀绑定（子串匹配限定 len>=8 防极短手工 --uuid 过宽命中）
+            matched, via = None, ''
             if cid_clean:
                 for row in ordered:
                     if row.uuid and (
@@ -582,110 +573,65 @@ class Storage:
                     ):
                         matched, via = row, 'uuid'
                         break
-            # 3. 其次匹配非空内容 SHA-256 指纹
             if matched is None and fp_clean:
                 for row in ordered:
                     if row.fingerprint and row.fingerprint == fp_clean:
                         matched, via = row, 'fingerprint'
                         break
-
             if matched is None:
                 return None
 
             if num_id:
                 matched.chat_id = chat_s
                 matched.numeric_msg_id = num_id
+                matched.in_flight = 0
                 matched.expires_at = 0  # 首次命中即永久保留该数字 ID 绑定
                 if not s.get(AgentSent, num_id):
                     s.add(AgentSent(msg_id=num_id, chat_id=chat_s))
-            s.commit()
             return {'id': matched.id, 'om_id': matched.om_id, 'via': via}
-        except Exception:
-            s.rollback()
-            raise
-        finally:
-            s.close()
 
     # ---- 跨进程替身卡片轮次状态 ----
+    _TURN_STR_FIELDS = (
+        'turn_id', 'chat_id', 'trigger_msg_id', 'thread_root_id', 'open_chat_id',
+        'target_kind', 'target_om_id', 'target_thread_id', 'progress_om_id', 'raw_footer',
+    )
+    _TURN_BOOL_FIELDS = (
+        'reply_in_thread', 'card_mode_active', 'thread_required', 'progress_closed', 'external_card_sent',
+    )
+
     def turn_create(self, data: dict) -> str:
-        s = self.Session()
-        try:
-            now = int(datetime.now().timestamp())
-            # 顺手清理超过 24h 的历史轮次
+        now = int(datetime.now().timestamp())
+        with self._session(commit=True) as s:
             s.query(StandInTurn).filter(StandInTurn.created_at < now - 86400).delete()
-            row = StandInTurn(
-                turn_id=str(data['turn_id']),
-                chat_id=str(data['chat_id']),
-                trigger_msg_id=str(data.get('trigger_msg_id') or ''),
-                thread_root_id=str(data.get('thread_root_id') or ''),
-                open_chat_id=str(data.get('open_chat_id') or ''),
-                target_kind=str(data.get('target_kind') or 'fallback'),
-                target_om_id=str(data.get('target_om_id') or ''),
-                target_thread_id=str(data.get('target_thread_id') or ''),
-                reply_in_thread=1 if data.get('reply_in_thread') else 0,
-                card_mode_active=1 if data.get('card_mode_active') else 0,
-                thread_required=1 if data.get('thread_required') else 0,
-                progress_om_id=str(data.get('progress_om_id') or ''),
-                progress_closed=1 if data.get('progress_closed') else 0,
-                external_card_sent=1 if data.get('external_card_sent') else 0,
-                raw_footer=str(data.get('raw_footer') or ''),
-                created_at=now,
-                closed_at=0,
-            )
+            kwargs = {k: str(data.get(k) or ('fallback' if k == 'target_kind' else '')) for k in self._TURN_STR_FIELDS}
+            kwargs.update({k: 1 if data.get(k) else 0 for k in self._TURN_BOOL_FIELDS})
+            row = StandInTurn(**kwargs, created_at=now, closed_at=0)
             s.add(row)
-            s.commit()
             return row.turn_id
-        except Exception:
-            s.rollback()
-            raise
-        finally:
-            s.close()
 
     def turn_get(self, turn_id: str):
         if not turn_id:
             return None
-        s = self.Session()
-        try:
+        with self._session() as s:
             r = s.get(StandInTurn, str(turn_id))
             if not r:
                 return None
-            return {
-                'turn_id': r.turn_id,
-                'chat_id': r.chat_id,
-                'trigger_msg_id': r.trigger_msg_id,
-                'thread_root_id': r.thread_root_id,
-                'open_chat_id': r.open_chat_id,
-                'target_kind': r.target_kind,
-                'target_om_id': r.target_om_id,
-                'target_thread_id': r.target_thread_id,
-                'reply_in_thread': bool(r.reply_in_thread),
-                'card_mode_active': bool(r.card_mode_active),
-                'thread_required': bool(r.thread_required),
-                'progress_om_id': r.progress_om_id,
-                'progress_closed': bool(r.progress_closed),
-                'external_card_sent': bool(r.external_card_sent),
-                'raw_footer': r.raw_footer,
-                'created_at': r.created_at,
-                'closed_at': r.closed_at,
-            }
-        finally:
-            s.close()
+            out = {k: getattr(r, k) for k in self._TURN_STR_FIELDS}
+            out.update({k: bool(getattr(r, k)) for k in self._TURN_BOOL_FIELDS})
+            out['created_at'] = r.created_at
+            out['closed_at'] = r.closed_at
+            return out
 
     def turn_set_progress(self, turn_id: str, progress_om_id: str):
-        s = self.Session()
-        try:
+        with self._session(commit=True) as s:
             s.query(StandInTurn).filter(StandInTurn.turn_id == str(turn_id)).update({
                 'progress_om_id': str(progress_om_id),
                 'progress_closed': 0,
             })
-            s.commit()
-        finally:
-            s.close()
 
     def turn_claim_progress(self, turn_id: str):
         """原子条件认领进度卡（WHERE progress_closed=0），确保同一轮次至多消费/原地 PATCH 一次。"""
-        s = self.Session()
-        try:
+        with self._session(commit=True) as s:
             r = s.get(StandInTurn, str(turn_id))
             if not r or not r.progress_om_id or r.progress_closed:
                 return None
@@ -699,32 +645,18 @@ class Storage:
                 )
                 .update({'progress_closed': 1})
             )
-            s.commit()
             return prog_id if updated == 1 else None
-        except Exception:
-            s.rollback()
-            raise
-        finally:
-            s.close()
 
     def turn_mark_external_card_sent(self, turn_id: str):
         if not turn_id:
             return
-        s = self.Session()
-        try:
+        with self._session(commit=True) as s:
             s.query(StandInTurn).filter(StandInTurn.turn_id == str(turn_id)).update({'external_card_sent': 1})
-            s.commit()
-        finally:
-            s.close()
 
     def turn_close(self, turn_id: str):
         if not turn_id:
             return
-        s = self.Session()
-        try:
+        with self._session(commit=True) as s:
             s.query(StandInTurn).filter(StandInTurn.turn_id == str(turn_id)).update({
                 'closed_at': int(datetime.now().timestamp()),
             })
-            s.commit()
-        finally:
-            s.close()

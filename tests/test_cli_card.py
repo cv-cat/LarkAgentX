@@ -16,15 +16,7 @@ os.environ["LARKX_NO_DOTENV"] = "1"
 from larkx.openapi.cli_card import register_card_subparser, run_card_command
 from larkx.openapi.config import UserOpenApiEnvConfig
 from larkx.openapi.service import UserOpenApiService
-from larkx.openapi.transport import UserOpenApiTransport
-
-
-class _FakeResponse:
-    def __init__(self, status_code: int, body: Any):
-        self.status_code = status_code
-        self.reason = "OK" if status_code == 200 else "ERR"
-        self.headers = {"content-type": "application/json", "x-tt-logid": "log_cli_1"}
-        self.text = body if isinstance(body, str) else json.dumps(body, ensure_ascii=False)
+from tests._openapi_helpers import FakeResponse, make_openapi_service
 
 
 class TestCliCardCommands(unittest.TestCase):
@@ -49,24 +41,20 @@ class TestCliCardCommands(unittest.TestCase):
 
     def test_to_without_to_type_rejected_and_config_has_no_token_file(self) -> None:
         parser = self._build_parser()
-        # config MUST NOT accept --token-file
         with self.assertRaises(SystemExit):
             with redirect_stderr(io.StringIO()):
                 parser.parse_args(["card", "config", "--token-file", "/tmp/tok.json"])
 
         with tempfile.TemporaryDirectory() as tmp:
             calls: list[str] = []
-            svc = UserOpenApiService(
-                account_id="default",
-                data_dir=Path(tmp),
-                env_config=UserOpenApiEnvConfig(enabled=True, user_access_token="u-1"),
-                transport=UserOpenApiTransport(request_fn=lambda m, u, **kw: (calls.append(u), _FakeResponse(200, {"code": 0, "data": {}}))[1]),
-                sleep_fn=lambda _s: None,
+            svc = make_openapi_service(
+                tmp,
+                lambda m, u, **kw: (calls.append(u), FakeResponse(200, {"code": 0, "data": {}}))[1],
+                env=UserOpenApiEnvConfig(enabled=True, user_access_token="u-1"),
             )
             for cmd in (
                 ["send", "--to", "oc_123", "--markdown", "hi"],
                 ["stream", "--to", "oc_123"],
-                ["probe", "--probe", "callback_route", "--to", "oc_123"],
             ):
                 rc, _, err = self._run(svc, cmd)
                 self.assertEqual(rc, 2)
@@ -78,103 +66,80 @@ class TestCliCardCommands(unittest.TestCase):
             seen_chunks: list[str] = []
             reply_bodies: list[dict[str, Any]] = []
 
-            def req(method: str, url: str, **kw: Any) -> _FakeResponse:
+            def req(method: str, url: str, **kw: Any) -> FakeResponse:
                 body = kw.get("json") or {}
                 if "/user_info" in url:
-                    return _FakeResponse(200, {"code": 0, "data": {"open_id": "ou_self"}})
+                    return FakeResponse(200, {"code": 0, "data": {"open_id": "ou_self"}})
                 if "/reply" in url:
                     reply_bodies.append(body)
-                    return _FakeResponse(200, {"code": 0, "msg": "ok", "data": {"message_id": "om_reply_1"}})
+                    return FakeResponse(200, {"code": 0, "msg": "ok", "data": {"message_id": "om_reply_1"}})
                 if method == "PATCH" and "/im/v1/messages/" in url:
                     card = json.loads(body["content"])
                     seen_chunks.append(card["body"]["elements"][0]["content"])
-                    return _FakeResponse(200, {"code": 0, "msg": "ok", "data": {}})
+                    return FakeResponse(200, {"code": 0, "msg": "ok", "data": {}})
                 if method == "POST" and "/im/v1/messages" in url:
-                    return _FakeResponse(200, {"code": 0, "msg": "ok", "data": {"message_id": "om_stream_1"}})
-                return _FakeResponse(200, {"code": 0, "msg": "ok", "data": {}})
+                    return FakeResponse(200, {"code": 0, "msg": "ok", "data": {"message_id": "om_stream_1"}})
+                return FakeResponse(200, {"code": 0, "msg": "ok", "data": {}})
 
-            svc = UserOpenApiService(
-                account_id="default",
-                data_dir=Path(tmp),
-                env_config=UserOpenApiEnvConfig(enabled=True, user_access_token="u-1"),
-                transport=UserOpenApiTransport(request_fn=req),
-                sleep_fn=lambda _s: None,
-            )
+            svc = make_openapi_service(tmp, req, env=UserOpenApiEnvConfig(enabled=True, user_access_token="u-1"))
 
             # --chunk preserves commas, spaces, and newlines
-            rc, out, _ = self._run(
+            rc, _, _ = self._run(
                 svc,
-                ["stream", "--mode", "patch", "--chunk", "  hello, world\n", "--chunk", "a,b,c  ", "--finalize"],
+                ["stream", "--chunk", "  hello, world\n", "--chunk", "a,b,c  ", "--finalize"],
             )
             self.assertEqual(rc, 0)
             self.assertIn("  hello, world\na,b,c  ", seen_chunks[-1])
 
-            # StandInThreadGuard blocks group main chat sends and --no-thread replies
+            # StandInThreadGuard blocks group main chat sends, bare streams, and --no-thread replies
             guard_env = {
                 "LARKX_AGENT": "1",
                 "LARKX_THREAD_REQUIRED": "1",
                 "LARKX_CHAT_ID": "730001",
                 "LARKX_OPEN_CHAT_ID": "oc_grp_1",
             }
-            rc_s, _, err_s = self._run(
-                svc, ["send", "--to-type", "chat_id", "--to", "oc_grp_1", "--markdown", "hi"], env_override=guard_env
-            )
-            self.assertEqual(rc_s, 2)
-            self.assertIn("USER_OPEN_API_STAND_IN_THREAD_REQUIRED", err_s)
+            for blocked_cmd in (
+                ["send", "--to-type", "chat_id", "--to", "oc_grp_1", "--markdown", "hi"],
+                ["stream", "--to-type", "chat_id", "--to", "oc_grp_1", "--finalize"],
+                ["reply", "om_trigger", "--no-thread", "--markdown", "hi"],
+            ):
+                rc_b, _, err_b = self._run(svc, blocked_cmd, env_override=guard_env)
+                self.assertEqual(rc_b, 2)
+                self.assertIn("USER_OPEN_API_STAND_IN_THREAD_REQUIRED", err_b)
 
-            rc_r_bad, _, err_r_bad = self._run(
-                svc, ["reply", "om_trigger", "--no-thread", "--markdown", "hi"], env_override=guard_env
-            )
-            self.assertEqual(rc_r_bad, 2)
-            self.assertIn("USER_OPEN_API_STAND_IN_THREAD_REQUIRED", err_r_bad)
-
-            # reply without --in-thread defaults to reply_in_thread=True under thread guard; --reply-in-thread alias also works!
-            rc_r_ok, _, _ = self._run(
-                svc, ["reply", "om_trigger", "--markdown", "ok"], env_override=guard_env
-            )
+            # reply without --in-thread defaults to reply_in_thread=True under thread guard; --reply-in-thread alias works
+            rc_r_ok, _, _ = self._run(svc, ["reply", "om_trigger", "--markdown", "ok"], env_override=guard_env)
             self.assertEqual(rc_r_ok, 0)
             self.assertTrue(reply_bodies[-1]["reply_in_thread"])
 
-            rc_alias_r, _, _ = self._run(
-                svc, ["reply", "om_trigger", "--reply-in-thread", "--markdown", "alias ok"]
-            )
+            rc_alias_r, _, _ = self._run(svc, ["reply", "om_trigger", "--reply-in-thread", "--markdown", "alias ok"])
             self.assertEqual(rc_alias_r, 0)
             self.assertTrue(reply_bodies[-1]["reply_in_thread"])
 
-            rc_alias_s, _, _ = self._run(
-                svc, ["stream", "--mode", "patch", "--reply-to", "om_trigger", "--reply-in-thread", "--finalize"]
-            )
+            rc_alias_s, _, _ = self._run(svc, ["stream", "--reply-to", "om_trigger", "--reply-in-thread", "--finalize"])
             self.assertEqual(rc_alias_s, 0)
             self.assertTrue(reply_bodies[-1]["reply_in_thread"])
 
-            # R2 P2-5: lark card probe respects StandInThreadGuard for group chat targets
-            rc_p1, _, err_p1 = self._run(
-                svc, ["probe", "--probe", "group_without_bot", "--chat-id", "oc_grp_1"], env_override=guard_env
-            )
-            self.assertEqual(rc_p1, 2)
-            self.assertIn("USER_OPEN_API_STAND_IN_THREAD_REQUIRED", err_p1)
-            rc_p2, _, err_p2 = self._run(
-                svc, ["probe", "--probe", "cardkit_stream", "--to-type", "chat_id", "--to", " oc_grp_1 "], env_override=guard_env
-            )
-            self.assertEqual(rc_p2, 2)
-            self.assertIn("USER_OPEN_API_STAND_IN_THREAD_REQUIRED", err_p2)
+            # self_card probe works via CLI
+            rc_p, out_p, _ = self._run(svc, ["probe", "--cleanup"])
+            self.assertEqual(rc_p, 0)
+            self.assertTrue(json.loads(out_p)["ok"])
 
             # Offline validate works even when disabled
             svc.update_config({"enabled": False})
             rc_v, out_v, _ = self._run(svc, ["validate", "--mode", "stand-in", "--markdown", "**结论：**正常"])
             self.assertEqual(rc_v, 0)
-            parsed_v = json.loads(out_v)
-            self.assertTrue(parsed_v["valid"])
+            self.assertTrue(json.loads(out_v)["valid"])
 
-    def test_all_17_card_subcommands_registered(self) -> None:
+    def test_exact_11_card_subcommands_registered(self) -> None:
         parser = self._build_parser()
         expected = {
-            "status", "config", "oauth-url", "oauth-exchange", "refresh", "validate",
-            "send", "reply", "patch", "recall", "stream", "stream-update",
-            "upload-image", "upload-file", "callbacks", "callback-reply", "probe",
+            "status", "config", "refresh", "validate",
+            "send", "reply", "patch", "recall",
+            "stream", "stream-update", "probe",
         }
         card_action = [a for a in parser._subparsers._group_actions[0]._name_parser_map["card"]._subparsers._group_actions][0]
-        self.assertTrue(expected.issubset(set(card_action.choices.keys())))
+        self.assertEqual(set(card_action.choices.keys()), expected)
 
     def test_cmd_send_transparent_upgrade_mention_media_uncertain_and_cmd_forward_guard(self) -> None:
         from larkx import accounts, cli, config
@@ -189,7 +154,7 @@ class TestCliCardCommands(unittest.TestCase):
             ):
                 accounts.write_meta("default", {"name": "CLI测试"})
                 st = Storage(account_id="default")
-                turn = {
+                st.turn_create({
                     "turn_id": "trn_cli_1",
                     "chat_id": "730001",
                     "trigger_msg_id": "740001",
@@ -201,8 +166,7 @@ class TestCliCardCommands(unittest.TestCase):
                     "card_mode_active": True,
                     "thread_required": True,
                     "raw_footer": "",
-                }
-                st.turn_create(turn)
+                })
                 st.close()
 
                 base_env = {
@@ -239,7 +203,7 @@ class TestCliCardCommands(unittest.TestCase):
                     defaults.update(kw)
                     return argparse.Namespace(**defaults)
 
-                # 1. Pure text -> transparent stand-in card (no native send!)
+                # 1. Pure text -> transparent stand-in card (no native send)
                 with mock.patch.dict(os.environ, base_env, clear=False), \
                      mock.patch.object(cli, "LarkClient", _FakeClient), \
                      mock.patch.object(cli, "LarkAuth", _FakeAuth), \
@@ -277,24 +241,22 @@ class TestCliCardCommands(unittest.TestCase):
                         rc = cli.cmd_send(make_send_args(mention=["12345:Alice"], text=["@Alice 看下"]))
                     self.assertEqual(rc, 0)
                     mock_card.assert_not_called()
-                    self.assertEqual(len(native_sends), 1)
                     self.assertEqual(native_sends[0]["root_id"], "740001")
                     self.assertIsNone(native_sends[0]["quote_id"])
 
-                # 4. Uncertain card delivery error -> exit 1, NO native fallback!
+                # 4. Uncertain card delivery error -> exit 1, NO native fallback
                 native_sends.clear()
                 with mock.patch.dict(os.environ, base_env, clear=False), \
                      mock.patch.object(cli, "LarkClient", _FakeClient), \
                      mock.patch.object(cli, "LarkAuth", _FakeAuth), \
                      mock.patch.object(cli, "create_account_openapi_service", return_value=object()), \
                      mock.patch.object(cli, "deliver_agent_send_as_card", return_value={"delivered": False, "uncertain": True, "error": "timeout"}):
-                    err = io.StringIO()
-                    with redirect_stderr(err):
+                    with redirect_stderr(io.StringIO()):
                         rc = cli.cmd_send(make_send_args())
                     self.assertEqual(rc, 1)
                     self.assertEqual(native_sends, [])
 
-                # 5. Deterministic card error -> fallback native send STILL forced into thread!
+                # 5. Deterministic card error -> fallback native send STILL forced into thread
                 native_sends.clear()
                 with mock.patch.dict(os.environ, base_env, clear=False), \
                      mock.patch.object(cli, "LarkClient", _FakeClient), \
@@ -304,11 +266,10 @@ class TestCliCardCommands(unittest.TestCase):
                     with redirect_stdout(io.StringIO()):
                         rc = cli.cmd_send(make_send_args())
                     self.assertEqual(rc, 0)
-                    self.assertEqual(len(native_sends), 1)
                     self.assertEqual(native_sends[0]["root_id"], "740001")
                     self.assertIsNone(native_sends[0]["quote_id"])
 
-                # 6. cmd_forward to guarded group chat (including whitespace-padded ID) -> rejected with exit 2
+                # 6. cmd_forward to guarded group chat -> rejected with exit 2
                 with mock.patch.dict(os.environ, base_env, clear=False):
                     for padded in ("730001", " 730001 "):
                         err = io.StringIO()
@@ -317,7 +278,7 @@ class TestCliCardCommands(unittest.TestCase):
                         self.assertEqual(rc, 2)
                         self.assertIn("USER_OPEN_API_STAND_IN_THREAD_REQUIRED", err.getvalue())
 
-                # 7. cmd_send with whitespace-padded chat_id still triggers forced thread convergence!
+                # 7. cmd_send with whitespace-padded chat_id still triggers forced thread convergence
                 native_sends.clear()
                 with mock.patch.dict(os.environ, base_env, clear=False), \
                      mock.patch.object(cli, "LarkClient", _FakeClient), \

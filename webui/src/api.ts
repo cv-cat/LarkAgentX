@@ -136,15 +136,7 @@ export interface UserOpenApiStatus {
   }
   capabilities: {
     send_as_user: boolean
-    cardkit_streaming: boolean
-    callback_listener: boolean
-    oauth_helper: boolean
-  }
-  callback_listener: {
-    enabled: boolean
-    connected: boolean
-    event_count: number
-    last_error?: string
+    patch_streaming: boolean
   }
   group_message_lookup?: {
     tat_fallback_available: boolean
@@ -154,7 +146,6 @@ export interface UserOpenApiStatus {
     last_error?: string
     updated_at?: number
   }
-  oauth_redirect_uri?: string
   last_error?: string
 }
 

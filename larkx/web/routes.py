@@ -181,7 +181,7 @@ def build_router(mgr: Manager, auth_required: bool) -> APIRouter:
         mgr.require(account_id)
         return mgr.logs.get(account_id, since)
 
-    # ---------- 用户态 OpenAPI（send_as_user）卡片能力（17 条路由，均带 Cache-Control: no-store） ----------
+    # ---------- 用户态 OpenAPI（send_as_user）管理路由（4 条，均带 Cache-Control: no-store） ----------
     async def _run_openapi(account_id: str, fn):
         try:
             svc = mgr.openapi_service(account_id)
@@ -215,61 +215,9 @@ def build_router(mgr: Manager, auth_required: bool) -> APIRouter:
     async def uoa_config(account_id: str, body: dict = Body(default_factory=dict)):
         return await _run_openapi(account_id, lambda svc: svc.update_config(body))
 
-    @r.post('/accounts/{account_id}/user-open-api/oauth/authorize-url')
-    async def uoa_oauth_url(account_id: str, body: dict = Body(default_factory=dict)):
-        return await _run_openapi(account_id, lambda svc: svc.oauth_authorize_url(body))
-
-    @r.post('/accounts/{account_id}/user-open-api/oauth/exchange')
-    async def uoa_oauth_exchange(account_id: str, body: dict = Body(default_factory=dict)):
-        return await _run_openapi(account_id, lambda svc: svc.exchange_oauth_code(body))
-
-    @r.post('/accounts/{account_id}/user-open-api/token/refresh')
-    async def uoa_token_refresh(account_id: str):
-        return await _run_openapi(account_id, lambda svc: svc.refresh_token())
-
     @r.post('/accounts/{account_id}/user-open-api/validate')
     async def uoa_validate(account_id: str, body: dict = Body(default_factory=dict)):
         return await _run_openapi(account_id, lambda svc: svc.validate(body))
-
-    @r.post('/accounts/{account_id}/user-open-api/messages')
-    async def uoa_send(account_id: str, body: dict = Body(default_factory=dict)):
-        return await _run_openapi(account_id, lambda svc: svc.send(body))
-
-    @r.post('/accounts/{account_id}/user-open-api/messages/{message_id}/reply')
-    async def uoa_reply(account_id: str, message_id: str, body: dict = Body(default_factory=dict)):
-        return await _run_openapi(account_id, lambda svc: svc.reply(message_id, body))
-
-    @r.patch('/accounts/{account_id}/user-open-api/messages/{message_id}')
-    async def uoa_patch(account_id: str, message_id: str, body: dict = Body(default_factory=dict)):
-        return await _run_openapi(account_id, lambda svc: svc.patch(message_id, body))
-
-    @r.delete('/accounts/{account_id}/user-open-api/messages/{message_id}')
-    async def uoa_recall(account_id: str, message_id: str):
-        return await _run_openapi(account_id, lambda svc: svc.recall(message_id))
-
-    @r.post('/accounts/{account_id}/user-open-api/streams')
-    async def uoa_start_stream(account_id: str, body: dict = Body(default_factory=dict)):
-        return await _run_openapi(account_id, lambda svc: svc.start_stream(body))
-
-    @r.patch('/accounts/{account_id}/user-open-api/streams/{stream_id}')
-    async def uoa_update_stream(account_id: str, stream_id: str, body: dict = Body(default_factory=dict)):
-        return await _run_openapi(account_id, lambda svc: svc.update_stream(stream_id, body))
-
-    @r.post('/accounts/{account_id}/user-open-api/images')
-    async def uoa_upload_image(account_id: str, body: dict = Body(default_factory=dict)):
-        return await _run_openapi(account_id, lambda svc: svc.upload_image(body))
-
-    @r.post('/accounts/{account_id}/user-open-api/files')
-    async def uoa_upload_file(account_id: str, body: dict = Body(default_factory=dict)):
-        return await _run_openapi(account_id, lambda svc: svc.upload_file(body))
-
-    @r.get('/accounts/{account_id}/user-open-api/callbacks')
-    async def uoa_callbacks(account_id: str, limit: int = Query(50, ge=1, le=200)):
-        return await _run_openapi(account_id, lambda svc: svc.list_callbacks(limit=limit))
-
-    @r.post('/accounts/{account_id}/user-open-api/callbacks/reply')
-    async def uoa_callback_reply(account_id: str, body: dict = Body(default_factory=dict)):
-        return await _run_openapi(account_id, lambda svc: svc.reply_to_callback(body))
 
     @r.post('/accounts/{account_id}/user-open-api/probe')
     async def uoa_probe(account_id: str, body: dict = Body(default_factory=dict)):

@@ -183,13 +183,30 @@ class TestOpenApiConfig(unittest.TestCase):
             self.assertNotIn("user_access_token", patched)
             self.assertNotIn("app_secret", patched)
 
-        # P2-1: oauth_redirect_uri rejects javascript: while allowing "" (clear) and https://
-        with self.assertRaises(Exception):
-            UserOpenApiConfigUpdateIn.model_validate({"oauth_redirect_uri": "javascript:alert(1)"})
-        ok_clear = UserOpenApiConfigUpdateIn.model_validate({"oauth_redirect_uri": ""})
-        self.assertEqual(ok_clear.oauth_redirect_uri, "")
-        ok_https = UserOpenApiConfigUpdateIn.model_validate({"oauth_redirect_uri": "https://example.com/cb"})
-        self.assertEqual(ok_https.oauth_redirect_uri, "https://example.com/cb")
+        # Legacy user_openapi.json backward compatibility: unknown historical keys tolerated on disk read
+        with tempfile.TemporaryDirectory() as tmp_legacy:
+            legacy_store = UserOpenApiConfigStore(Path(tmp_legacy))
+            legacy_store.file_path.write_text(
+                json.dumps({
+                    "enabled": True,
+                    "domain": "feishu",
+                    "user_access_token": "u-legacy-1",
+                    "callback_ws_enabled": True,
+                    "callback_listener_enabled": True,
+                    "oauth_redirect_uri": "https://legacy.example.com/cb",
+                    "token_file": "/etc/passwd",
+                }),
+                encoding="utf-8",
+            )
+            loaded = legacy_store.load()
+            self.assertNotIn("token_file", loaded)
+            resolved_legacy = resolve_user_openapi_config(UserOpenApiEnvConfig(), loaded)
+            self.assertTrue(resolved_legacy.enabled)
+            self.assertEqual(resolved_legacy.user_access_token, "u-legacy-1")
+            # Strict PUT /config schema still rejects removed/unknown fields
+            for removed_key in ("callback_ws_enabled", "callback_listener_enabled", "oauth_redirect_uri"):
+                with self.assertRaises(Exception):
+                    UserOpenApiConfigUpdateIn.model_validate({removed_key: "x"})
 
         # R2 P2-2 & Nit-1: strict ASCII LDH rejects semicolon & Unicode IDNA dots; bool token_expires_at ignored
         for bad_ldh in (
@@ -204,6 +221,34 @@ class TestOpenApiConfig(unittest.TestCase):
             {"enabled": True, "user_access_token": "u-1", "token_expires_at": True},
         )
         self.assertIsNone(res_bool_exp.token_expires_at)
+
+        # R2 P2-B + R3 P2-2: FileLock/ensure_private_dir create dirs atomically as 0o700 (no 0o777 window) & keep existing 0o755 dirs intact
+        if os.name != "nt":
+            from unittest import mock
+            from larkx.locks import FileLock
+            with tempfile.TemporaryDirectory() as tmp_lock:
+                existing_755 = Path(tmp_lock) / "shared_755"
+                existing_755.mkdir(mode=0o755)
+                os.chmod(str(existing_755), 0o755)
+                old_umask = os.umask(0)
+                observed_mkdir_modes: list[int] = []
+                orig_mkdir = os.mkdir
+
+                def spy_mkdir(p: Any, mode: int = 0o777, *args: Any, **kwargs: Any) -> None:
+                    orig_mkdir(p, mode, *args, **kwargs)
+                    observed_mkdir_modes.append(stat.S_IMODE(Path(p).stat().st_mode))
+
+                try:
+                    new_dir = existing_755 / "fresh_priv_dir" / "nested"
+                    lk_path = new_dir / "state.lock"
+                    with mock.patch("os.mkdir", side_effect=spy_mkdir):
+                        with FileLock(lk_path):
+                            self.assertEqual(stat.S_IMODE(lk_path.stat().st_mode), 0o600)
+                            self.assertEqual(stat.S_IMODE(new_dir.stat().st_mode), 0o700)
+                    self.assertEqual(observed_mkdir_modes, [0o700, 0o700])
+                    self.assertEqual(stat.S_IMODE(existing_755.stat().st_mode), 0o755)
+                finally:
+                    os.umask(old_umask)
 
 
 if __name__ == "__main__":

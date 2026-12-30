@@ -1,12 +1,13 @@
 from __future__ import annotations
 
-import base64
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import threading
-import time
 import unittest
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
@@ -14,6 +15,7 @@ from urllib.parse import parse_qs, urlparse
 os.environ["LARKX_NO_DOTENV"] = "1"
 
 import requests
+from loguru import logger
 
 from larkx.client import (
     LarkClient,
@@ -21,95 +23,37 @@ from larkx.client import (
     encode_pull_chat_open_id_request,
 )
 from larkx.openapi.config import UserOpenApiEnvConfig
-from larkx.openapi.service import UserOpenApiService, UserOpenApiServiceError
-from larkx.openapi.transport import UserOpenApiTransport
+from larkx.openapi.service import UserOpenApiServiceError, _strip_images_from_card_node
+from larkx.openapi.stand_in_card import is_uncertain_card_delivery_error
+from larkx.openapi.transport import UserOpenApiError, UserOpenApiTransport
 from larkx.proto import decoders, proto_pb2 as P
-
-
-class _FakeResponse:
-    def __init__(self, status_code: int, body: Any, headers: dict[str, str] | None = None):
-        self.status_code = status_code
-        self.reason = "OK" if status_code == 200 else "ERR"
-        self.headers = headers or {"content-type": "application/json", "x-tt-logid": "log_test_1"}
-        self.text = body if isinstance(body, str) else json.dumps(body, ensure_ascii=False)
-
-
-class _FakeWS:
-    def __init__(self, **kwargs: Any):
-        self.kwargs = kwargs
-        self._connected = False
-        self.closed = False
-
-    def start(self) -> None:
-        self._connected = True
-
-    def connected(self) -> bool:
-        return self._connected and not self.closed
-
-    def close(self) -> None:
-        self.closed = True
-        self._connected = False
+from tests._openapi_helpers import FakeResponse, make_openapi_service
 
 
 class TestOpenApiServiceAndClientHooks(unittest.TestCase):
-    def _make_service(
-        self,
-        tmp: str,
-        handler: Any,
-        *,
-        env: UserOpenApiEnvConfig | None = None,
-        ws_list: list[_FakeWS] | None = None,
-        now_box: list[int] | None = None,
-    ) -> UserOpenApiService:
-        transport = UserOpenApiTransport(request_fn=handler)
-        created_ws = ws_list if ws_list is not None else []
-
-        def ws_factory(**kw: Any) -> _FakeWS:
-            inst = _FakeWS(**kw)
-            created_ws.append(inst)
-            return inst
-
-        return UserOpenApiService(
-            account_id="default",
-            data_dir=Path(tmp),
-            env_config=env,
-            transport=transport,
-            ws_client_factory=ws_factory,
-            now_ms_fn=(lambda: now_box[0]) if now_box is not None else None,
-            sleep_fn=lambda _s: None,
-        )
-
-    def test_fail_closed_and_hot_disable_disconnects_ws(self) -> None:
+    def test_fail_closed_and_hot_disable_rejects_writes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            ws_list: list[_FakeWS] = []
             calls: list[str] = []
 
-            def req(method: str, url: str, **kw: Any) -> _FakeResponse:
+            def req(method: str, url: str, **kw: Any) -> FakeResponse:
                 calls.append(f"{method} {url}")
-                return _FakeResponse(200, {"code": 0, "msg": "ok", "data": {"message_id": "om_1"}})
+                return FakeResponse(200, {"code": 0, "msg": "ok", "data": {"message_id": "om_1"}})
 
-            svc = self._make_service(
+            svc = make_openapi_service(
                 tmp,
                 req,
                 env=UserOpenApiEnvConfig(user_access_token="u-tok", app_id="cli_1", app_secret="sec_1"),
-                ws_list=ws_list,
             )
             svc.start()
-            # Disabled by default -> zero network calls, write fails with USER_OPEN_API_DISABLED
             self.assertFalse(svc.is_ready())
             with self.assertRaises(UserOpenApiServiceError) as ctx:
                 svc.send({"receive_id_type": "open_id", "receive_id": "ou_1", "card": {"kind": "raw", "card": {"schema": "2.0", "body": {"elements": []}}}})
             self.assertEqual(ctx.exception.code, "USER_OPEN_API_DISABLED")
             self.assertEqual(calls, [])
 
-            # Enable + callback listener -> WS connects
-            svc.update_config({"enabled": True, "callback_listener_enabled": True})
-            self.assertEqual(len(ws_list), 1)
-            self.assertTrue(ws_list[0].connected())
-
-            # Hot disable -> WS closes immediately & writes fail again
+            svc.update_config({"enabled": True})
+            self.assertTrue(svc.is_ready())
             svc.update_config({"enabled": False})
-            self.assertTrue(ws_list[0].closed)
             with self.assertRaises(UserOpenApiServiceError) as ctx2:
                 svc.recall("om_1")
             self.assertEqual(ctx2.exception.code, "USER_OPEN_API_DISABLED")
@@ -117,15 +61,11 @@ class TestOpenApiServiceAndClientHooks(unittest.TestCase):
     def test_strict_http_200_non_json_and_missing_code_and_empty_message_id(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             responses = [
-                _FakeResponse(200, "<html>login page</html>", {"content-type": "text/html"}),
-                _FakeResponse(200, {"msg": "no numeric code"}),
-                _FakeResponse(200, {"code": 0, "msg": "ok", "data": {}}),  # empty message_id
+                FakeResponse(200, "<html>login page</html>", {"content-type": "text/html"}),
+                FakeResponse(200, {"msg": "no numeric code"}),
+                FakeResponse(200, {"code": 0, "msg": "ok", "data": {}}),
             ]
-
-            def req(method: str, url: str, **kw: Any) -> _FakeResponse:
-                return responses.pop(0)
-
-            svc = self._make_service(tmp, req, env=UserOpenApiEnvConfig(enabled=True, user_access_token="u-1"))
+            svc = make_openapi_service(tmp, lambda m, u, **kw: responses.pop(0), env=UserOpenApiEnvConfig(enabled=True, user_access_token="u-1"))
             for _ in range(3):
                 with self.assertRaises(UserOpenApiServiceError) as ctx:
                     svc.send({
@@ -140,16 +80,16 @@ class TestOpenApiServiceAndClientHooks(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             refresh_calls = [0]
 
-            def req(method: str, url: str, **kw: Any) -> _FakeResponse:
+            def req(method: str, url: str, **kw: Any) -> FakeResponse:
                 if "/oauth/token" in url:
                     refresh_calls[0] += 1
-                    return _FakeResponse(200, {"code": 0, "data": {"access_token": f"u-new-{refresh_calls[0]}", "refresh_token": "ur-new", "expires_in": 7200}})
+                    return FakeResponse(200, {"code": 0, "data": {"access_token": f"u-new-{refresh_calls[0]}", "refresh_token": "ur-new", "expires_in": 7200}})
                 auth = (kw.get("headers") or {}).get("Authorization", "")
                 if auth == "Bearer u-old":
-                    return _FakeResponse(200, {"code": 99991663, "msg": "token expired"})
-                return _FakeResponse(200, {"code": 0, "msg": "ok", "data": {"message_id": "om_refreshed"}})
+                    return FakeResponse(200, {"code": 99991663, "msg": "token expired"})
+                return FakeResponse(200, {"code": 0, "msg": "ok", "data": {"message_id": "om_refreshed"}})
 
-            svc = self._make_service(
+            svc = make_openapi_service(
                 tmp,
                 req,
                 env=UserOpenApiEnvConfig(enabled=True, app_id="cli_1", app_secret="sec_1", user_access_token="u-old", refresh_token="ur-old"),
@@ -158,9 +98,7 @@ class TestOpenApiServiceAndClientHooks(unittest.TestCase):
             self.assertEqual(r1["message_id"], "om_refreshed")
             self.assertEqual(refresh_calls[0], 1)
 
-            # Second late call with stale_token="u-old" must reuse already-saved token without calling refresh again
-            resolved = svc.resolved_config()
-            after = svc._perform_refresh(resolved, stale_token="u-old")
+            after = svc._perform_refresh(svc.resolved_config(), stale_token="u-old")
             self.assertEqual(after.user_access_token, "u-new-1")
             self.assertEqual(refresh_calls[0], 1)
 
@@ -171,34 +109,34 @@ class TestOpenApiServiceAndClientHooks(unittest.TestCase):
             token_file.write_text(json.dumps({"user_access_token": "u-no-read"}), encoding="utf-8")
             list_calls: list[tuple[str, dict[str, list[str]]]] = []
 
-            def req(method: str, url: str, **kw: Any) -> _FakeResponse:
+            def req(method: str, url: str, **kw: Any) -> FakeResponse:
                 auth = (kw.get("headers") or {}).get("Authorization", "")
                 if "/tenant_access_token/" in url:
-                    return _FakeResponse(200, {"code": 0, "data": {"tenant_access_token": "t-app-1", "expire": 7200}})
+                    return FakeResponse(200, {"code": 0, "data": {"tenant_access_token": "t-app-1", "expire": 7200}})
                 if "/open-apis/im/v1/messages?" in url:
                     qs = parse_qs(urlparse(url).query)
                     list_calls.append((auth, qs))
                     cid = qs["container_id"][0]
                     if auth == "Bearer u-no-read":
-                        return _FakeResponse(200, {"code": 230027, "msg": "no get_as_user permission"})
+                        return FakeResponse(200, {"code": 230027, "msg": "no get_as_user permission"})
                     if auth == "Bearer t-app-1" and cid == "oc_no_bot":
-                        return _FakeResponse(200, {"code": 230002, "msg": "bot not in chat"})
-                    return _FakeResponse(200, {
+                        return FakeResponse(200, {"code": 230002, "msg": "bot not in chat"})
+                    return FakeResponse(200, {
                         "code": 0,
                         "data": {
                             "items": [
                                 {
                                     "message_id": "om_hit_1",
                                     "thread_id": "omt_1",
-                                    "create_time": "1700000000450",  # +450ms fuzzy window!
+                                    "create_time": "1700000000450",
                                     "body": {"content": json.dumps({"text": "@_user_1 汇报一下今天的进展"})},
                                 }
                             ]
                         },
                     })
-                return _FakeResponse(200, {"code": 0, "data": {"message_id": "om_sent"}})
+                return FakeResponse(200, {"code": 0, "data": {"message_id": "om_sent"}})
 
-            svc = self._make_service(
+            svc = make_openapi_service(
                 tmp,
                 req,
                 env=UserOpenApiEnvConfig(enabled=True, app_id="cli_1", app_secret="sec_1", token_file=str(token_file)),
@@ -206,36 +144,50 @@ class TestOpenApiServiceAndClientHooks(unittest.TestCase):
             )
             svc._last_error = "existing write error"
 
-            # 1. UAT gets 230027 -> TAT fallback succeeds on oc_with_bot; last_error untouched!
+            # 1. UAT 230027 -> TAT fallback on oc_with_bot; last_error untouched
             hit = svc.resolve_open_message_id(
                 numeric_message_id="7400000001",
                 open_chat_id="oc_with_bot",
-                create_time=1_700_000_000,  # Unix seconds
+                create_time=1_700_000_000,
                 text_hint="汇报一下今天的进展",
             )
             self.assertEqual(hit, {"om_id": "om_hit_1", "thread_id": "omt_1"})
-            self.assertEqual(svc._last_error, "existing write error")  # read error did NOT clear or pollute write error!
+            self.assertEqual(svc._last_error, "existing write error")
             st = svc.status()
             self.assertTrue(st["group_message_lookup"]["uat_missing_read_scope"])
             self.assertEqual(st["group_message_lookup"]["last_source"], "tat")
 
-            # 2. Fuzzy ±1000ms single candidate with mismatched text MUST return None (never misbind!)
-            miss_text = svc.resolve_open_message_id(
-                numeric_message_id="7400000002",
-                open_chat_id="oc_with_bot",
-                create_time=1_700_000_000,
-                text_hint="完全不相关的问题",
+            # 2. Fuzzy ±1000ms single candidate with mismatched or missing/mention-only text MUST return None (P1-4)
+            for bad_hint in ("完全不相关的问题", None, "", "@chovey "):
+                self.assertIsNone(
+                    svc.resolve_open_message_id(
+                        numeric_message_id=f"7400000002_{bad_hint!r}",
+                        open_chat_id="oc_with_bot",
+                        create_time=1_700_000_000,
+                        text_hint=bad_hint,
+                    ),
+                    msg=f"fuzzy window should reject hint={bad_hint!r}",
+                )
+            # Exact-ms match still succeeds without text_hint
+            self.assertEqual(
+                svc.resolve_open_message_id(
+                    numeric_message_id="7400000002_exact",
+                    open_chat_id="oc_with_bot",
+                    create_time=1_700_000_000_450,
+                    text_hint=None,
+                ),
+                {"om_id": "om_hit_1", "thread_id": "omt_1"},
             )
-            self.assertIsNone(miss_text)
 
-            # 3. TAT gets 230002 on oc_no_bot -> negative cached ONLY for oc_no_bot, NOT oc_with_bot!
-            miss_nobot = svc.resolve_open_message_id(
-                numeric_message_id="7400000003",
-                open_chat_id="oc_no_bot",
-                create_time=1_700_000_000,
-                text_hint="汇报一下今天的进展",
+            # 3. TAT 230002 on oc_no_bot negative-cached ONLY for oc_no_bot
+            self.assertIsNone(
+                svc.resolve_open_message_id(
+                    numeric_message_id="7400000003",
+                    open_chat_id="oc_no_bot",
+                    create_time=1_700_000_000,
+                    text_hint="汇报一下今天的进展",
+                )
             )
-            self.assertIsNone(miss_nobot)
             calls_before = len(list_calls)
             self.assertIsNone(
                 svc.resolve_open_message_id(
@@ -245,18 +197,18 @@ class TestOpenApiServiceAndClientHooks(unittest.TestCase):
                     text_hint="汇报一下今天的进展",
                 )
             )
-            self.assertEqual(len(list_calls), calls_before)  # negative cache hit!
-
-            # oc_with_bot still works via TAT!
-            hit2 = svc.resolve_open_message_id(
-                numeric_message_id="7400000005",
-                open_chat_id="oc_with_bot",
-                create_time=1_700_000_000,
-                text_hint="汇报一下今天的进展",
+            self.assertEqual(len(list_calls), calls_before)
+            self.assertEqual(
+                svc.resolve_open_message_id(
+                    numeric_message_id="7400000005",
+                    open_chat_id="oc_with_bot",
+                    create_time=1_700_000_000,
+                    text_hint="汇报一下今天的进展",
+                ),
+                {"om_id": "om_hit_1", "thread_id": "omt_1"},
             )
-            self.assertEqual(hit2, {"om_id": "om_hit_1", "thread_id": "omt_1"})
 
-            # 4. Hot-swapping token_file UAT immediately clears UAT read_perm_denied_cache!
+            # 4. Hot-swapping token_file clears UAT read_perm_denied_cache immediately
             token_file.write_text(json.dumps({"user_access_token": "u-with-read-perm"}), encoding="utf-8")
             hit3 = svc.resolve_open_message_id(
                 numeric_message_id="7400000006",
@@ -269,12 +221,9 @@ class TestOpenApiServiceAndClientHooks(unittest.TestCase):
 
     def test_list_messages_thread_omits_start_end_time(self) -> None:
         seen_urls: list[str] = []
-
-        def req(method: str, url: str, **kw: Any) -> _FakeResponse:
-            seen_urls.append(url)
-            return _FakeResponse(200, {"code": 0, "data": {"items": []}})
-
-        t = UserOpenApiTransport(request_fn=req)
+        t = UserOpenApiTransport(
+            request_fn=lambda m, u, **kw: (seen_urls.append(u), FakeResponse(200, {"code": 0, "data": {"items": []}}))[1]
+        )
         t.list_messages("https://open.feishu.cn", "u-1", container_id_type="thread", container_id="omt_1", start_time="100", end_time="200")
         qs = parse_qs(urlparse(seen_urls[0]).query)
         self.assertNotIn("start_time", qs)
@@ -284,24 +233,21 @@ class TestOpenApiServiceAndClientHooks(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             attempts: list[dict[str, Any]] = []
 
-            def req(method: str, url: str, **kw: Any) -> _FakeResponse:
+            def req(method: str, url: str, **kw: Any) -> FakeResponse:
                 body = kw.get("json") or {}
                 attempts.append(body)
                 if len(attempts) == 1:
-                    return _FakeResponse(400, {"code": 230099, "msg": "ErrCode: 200570 card contains invalid image keys"})
-                return _FakeResponse(200, {"code": 0, "msg": "ok", "data": {"message_id": "om_img_fixed"}})
+                    return FakeResponse(400, {"code": 230099, "msg": "ErrCode: 200570 card contains invalid image keys"})
+                return FakeResponse(200, {"code": 0, "msg": "ok", "data": {"message_id": "om_img_fixed"}})
 
-            svc = self._make_service(tmp, req, env=UserOpenApiEnvConfig(enabled=True, user_access_token="u-1"))
+            svc = make_openapi_service(tmp, req, env=UserOpenApiEnvConfig(enabled=True, user_access_token="u-1"))
             res = svc.send({
                 "receive_id_type": "open_id",
                 "receive_id": "ou_1",
                 "uuid": "same_uuid_123",
                 "card": {
                     "kind": "raw",
-                    "card": {
-                        "schema": "2.0",
-                        "body": {"elements": [{"tag": "img", "img_key": "img_v3_bad"}]},
-                    },
+                    "card": {"schema": "2.0", "body": {"elements": [{"tag": "img", "img_key": "img_v3_bad"}]}},
                 },
             })
             self.assertEqual(res["message_id"], "om_img_fixed")
@@ -310,108 +256,286 @@ class TestOpenApiServiceAndClientHooks(unittest.TestCase):
             self.assertEqual(attempts[1]["uuid"], "same_uuid_123")
             self.assertIn("[Image omitted]", attempts[1]["content"])
 
-    def test_dual_track_stream_cardkit_fallback_settings_and_finalized_409(self) -> None:
+    def test_single_track_patch_stream_throttle_cross_process_concurrent_and_409_rollback(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            recalled: list[str] = []
-            settings_payloads: list[dict[str, Any]] = []
-            fail_cardkit = [False]
+            stream_dir = Path(tmp) / "stream"
+            now_box = [1_700_000_000_000]
+            sleeps: list[float] = []
+            patch_contents: list[str] = []
+            fail_next_patch = [False]
+            fail_img_once = [False]
+            msg_counter = [0]
 
-            def req(method: str, url: str, **kw: Any) -> _FakeResponse:
-                if "/tenant_access_token/" in url:
-                    return _FakeResponse(200, {"code": 0, "data": {"tenant_access_token": "t-1", "expire": 7200}})
-                if "/cardkit/v1/cards" in url and method == "POST":
-                    return _FakeResponse(200, {"code": 0, "data": {"card_id": "ck_1"}})
-                if "/elements/" in url and method == "PUT":
-                    if fail_cardkit[0]:
-                        return _FakeResponse(400, {"code": 99991672, "msg": "no cardkit permission"})
-                    return _FakeResponse(200, {"code": 0, "msg": "ok", "data": {}})
-                if "/settings" in url and method == "PATCH":
-                    settings_payloads.append(json.loads((kw.get("json") or {})["settings"]))
-                    return _FakeResponse(200, {"code": 0, "msg": "ok", "data": {}})
-                if "/im/v1/messages/" in url and method == "DELETE":
-                    recalled.append(url.rsplit("/", 1)[-1])
-                    return _FakeResponse(200, {"code": 0, "msg": "ok", "data": {}})
-                if "/im/v1/messages" in url and method == "POST":
-                    return _FakeResponse(200, {"code": 0, "msg": "ok", "data": {"message_id": f"om_stream_{len(recalled) + 1}"}})
-                if "/im/v1/messages/" in url and method == "PATCH":
-                    return _FakeResponse(200, {"code": 0, "msg": "ok", "data": {}})
-                return _FakeResponse(200, {"code": 0, "data": {"open_id": "ou_self"}})
+            def req(method: str, url: str, **kw: Any) -> FakeResponse:
+                body = kw.get("json") or {}
+                if "/user_info" in url:
+                    return FakeResponse(200, {"code": 0, "data": {"open_id": "ou_self"}})
+                if method == "POST" and "/im/v1/messages" in url:
+                    msg_counter[0] += 1
+                    return FakeResponse(200, {"code": 0, "msg": "ok", "data": {"message_id": f"om_st_{msg_counter[0]}"}})
+                if method == "PATCH" and "/im/v1/messages/" in url:
+                    if fail_next_patch[0]:
+                        fail_next_patch[0] = False
+                        return FakeResponse(503, {"code": 99991400, "msg": "temp unavailable"})
+                    if fail_img_once[0]:
+                        fail_img_once[0] = False
+                        return FakeResponse(400, {"code": 230099, "msg": "ErrCode: 200570 invalid image"})
+                    card = json.loads(body["content"])
+                    patch_contents.append(card["body"]["elements"][0]["content"])
+                    return FakeResponse(200, {"code": 0, "msg": "ok", "data": {}})
+                return FakeResponse(200, {"code": 0, "msg": "ok", "data": {}})
 
-            svc = self._make_service(
-                tmp,
-                req,
-                env=UserOpenApiEnvConfig(enabled=True, app_id="cli_1", app_secret="sec_1", user_access_token="u-1"),
+            def fake_sleep(sec: float) -> None:
+                sleeps.append(sec)
+                now_box[0] += int(sec * 1000)
+
+            s1 = make_openapi_service(
+                stream_dir, req, env=UserOpenApiEnvConfig(enabled=True, user_access_token="u-1"), now_box=now_box, sleep_fn=fake_sleep
+            )
+            s2 = make_openapi_service(
+                stream_dir, req, env=UserOpenApiEnvConfig(enabled=True, user_access_token="u-1"), now_box=now_box, sleep_fn=fake_sleep
             )
 
-            # 1. CardKit immediate finalize with NO chunks sends settings={"config":{"streaming_mode":False}}
-            s1 = svc.start_stream({"receive_id_type": "self", "initial_content": "done", "finalize": True})
-            self.assertEqual(s1["mode"], "cardkit")
-            self.assertTrue(s1["finalized"])
-            self.assertEqual(settings_payloads[-1], {"config": {"streaming_mode": False}})
-            # Late update after finalize -> 409 USER_OPEN_API_STREAM_FINALIZED
-            with self.assertRaises(UserOpenApiServiceError) as ctx:
-                svc.update_stream(s1["stream_id"], {"content": "late"})
-            self.assertEqual(ctx.exception.status_code, 409)
-            self.assertEqual(ctx.exception.code, "USER_OPEN_API_STREAM_FINALIZED")
+            # 1. Immediate finalize=True without chunks rejects subsequent updates with 409
+            fin0 = s1.start_stream({"title": "即时完成", "initial_content": "done", "finalize": True})
+            self.assertEqual(fin0["mode"], "patch")
+            self.assertTrue(fin0["finalized"])
+            with self.assertRaises(UserOpenApiServiceError) as ctx0:
+                s1.update_stream(fin0["stream_id"], {"content": "late"})
+            self.assertEqual(ctx0.exception.status_code, 409)
+            self.assertEqual(ctx0.exception.code, "USER_OPEN_API_STREAM_FINALIZED")
 
-            # 2. Step-wise CardKit failure 99991672 auto-recalls & falls back to UAT PATCH
-            s2 = svc.start_stream({"receive_id_type": "self", "initial_content": "init"})
-            fail_cardkit[0] = True
-            u2 = svc.update_stream(s2["stream_id"], {"content": "step 2", "finalize": True})
-            self.assertEqual(u2["mode"], "patch")
-            self.assertTrue(u2["fallback_used"])
-            self.assertEqual(u2["previous_message_id"], s2["message_id"])
-            self.assertTrue(u2["previous_recall"]["ok"])
-            self.assertIn(s2["message_id"], recalled)
+            # 2. Cross-process continuation + >=220ms PATCH throttle + 230099 image strip retry
+            st = s1.start_stream({"title": "跨进程流", "initial_content": "init", "finalize": False})
+            sid = st["stream_id"]
+            u1 = s1.update_stream(sid, {"content": "part 1", "finalize": False})
+            self.assertEqual(u1["version"], 2)
+            # Second immediate patch on same message triggers >=220ms throttle
+            u2 = s1.update_stream(sid, {"content": "part 2", "finalize": False})
+            self.assertEqual(u2["version"], 3)
+            self.assertTrue(any(s >= 0.21 for s in sleeps))
 
-    def test_callbacks_dedup_probes_and_offline_validate(self) -> None:
+            # Brand-new process instance s2 updates with invalid image (230099 retry) & failed finalize rolls back finalizing flag
+            fail_img_once[0] = True
+            u3 = s2.update_stream(sid, {"content": "![bad](img_v3_bad) part 3", "finalize": False})
+            self.assertEqual(u3["version"], 4)
+            self.assertIn("[Image omitted: bad]", patch_contents[-1])
+            self.assertNotIn("img_v3_bad", patch_contents[-1])
+
+            fail_next_patch[0] = True
+            with self.assertRaises(UserOpenApiServiceError):
+                s2.update_stream(sid, {"content": "try final", "finalize": True})
+
+            # After failed finalize rollback, s1 can still finalize cleanly (no permanent 409 deadlock!)
+            u4 = s1.update_stream(sid, {"content": "final ok", "finalize": True})
+            self.assertTrue(u4["finalized"])
+            self.assertEqual(u4["version"], 5)
+            with self.assertRaises(UserOpenApiServiceError) as ctx_409:
+                s2.update_stream(sid, {"content": "after finalize"})
+            self.assertEqual(ctx_409.exception.status_code, 409)
+
+            # 3. Concurrent updates on same stream serialize cleanly with monotonic versions
+            st_c = s1.start_stream({"title": "并发流", "finalize": False})
+            sid_c = st_c["stream_id"]
+            versions: list[int] = []
+            errs: list[Exception] = []
+
+            def worker(idx: int) -> None:
+                try:
+                    r = s1.update_stream(sid_c, {"content": f"chunk {idx}", "finalize": False})
+                    versions.append(r["version"])
+                except Exception as exc:
+                    errs.append(exc)
+
+            threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            self.assertEqual(errs, [])
+            self.assertEqual(sorted(versions), [2, 3, 4, 5])
+
+            # 4. Expired stream returns 404
+            now_box[0] += 2 * 60 * 60 * 1000
+            with self.assertRaises(UserOpenApiServiceError) as ctx_exp:
+                s1.update_stream(sid_c, {"content": "expired"})
+            self.assertEqual(ctx_exp.exception.status_code, 404)
+
+    def test_r1_blind_review_stream_preemption_inline_failure_and_cross_process_throttle(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            def req(method: str, url: str, **kw: Any) -> _FakeResponse:
+            # 1. [P1-1] Controlled preemption: stale non-finalize MUST NOT overwrite finalized card
+            pre_dir = Path(tmp) / "preempt"
+            sent_patches: list[str] = []
+
+            def req_pre(method: str, url: str, **kw: Any) -> FakeResponse:
+                body = kw.get("json") or {}
                 if "/user_info" in url:
-                    return _FakeResponse(200, {"code": 0, "data": {"open_id": "ou_self"}})
+                    return FakeResponse(200, {"code": 0, "data": {"open_id": "ou_self"}})
                 if method == "POST" and "/im/v1/messages" in url:
-                    return _FakeResponse(200, {"code": 0, "msg": "ok", "data": {"message_id": "om_probe_1"}})
+                    return FakeResponse(200, {"code": 0, "msg": "ok", "data": {"message_id": "om_pre_1"}})
                 if method == "PATCH" and "/im/v1/messages/" in url:
-                    return _FakeResponse(200, {"code": 0, "msg": "ok", "data": {}})
+                    card = json.loads(body["content"])
+                    sent_patches.append(card["body"]["elements"][0]["content"])
+                    return FakeResponse(200, {"code": 0, "msg": "ok", "data": {}})
+                return FakeResponse(200, {"code": 0, "msg": "ok", "data": {}})
+
+            svc = make_openapi_service(pre_dir, req_pre, env=UserOpenApiEnvConfig(enabled=True, user_access_token="u-1"))
+            sid = svc.start_stream({"title": "抢占测试", "finalize": False})["stream_id"]
+            stripe = svc._lock_stripe(sid)
+
+            # Gate Thread N right before acquiring stream op lock while Thread F completes finalize
+            orig_lock = svc._stream_stripe_locks[stripe]
+            n_paused = threading.Event()
+            release_n = threading.Event()
+
+            class _PreemptLock:
+                def __enter__(self) -> None:
+                    if threading.current_thread().name == "thread-N":
+                        n_paused.set()
+                        release_n.wait(timeout=5.0)
+                    orig_lock.acquire()
+
+                def __exit__(self, *exc: Any) -> None:
+                    orig_lock.release()
+
+            svc._stream_stripe_locks[stripe] = _PreemptLock()  # type: ignore[assignment]
+            n_err: list[Exception] = []
+
+            def run_n() -> None:
+                try:
+                    svc.update_stream(sid, {"content": "STALE_RUNNING", "finalize": False})
+                except Exception as exc:
+                    n_err.append(exc)
+
+            tn = threading.Thread(target=run_n, name="thread-N")
+            tn.start()
+            self.assertTrue(n_paused.wait(timeout=2.0))
+            fin_res = svc.update_stream(sid, {"content": "FINAL_DONE", "finalize": True})
+            self.assertTrue(fin_res["finalized"])
+            release_n.set()
+            tn.join(timeout=5.0)
+
+            self.assertEqual(sent_patches, ["FINAL_DONE"])
+            self.assertEqual(len(n_err), 1)
+            self.assertIsInstance(n_err[0], UserOpenApiServiceError)
+            self.assertEqual(n_err[0].code, "USER_OPEN_API_STREAM_FINALIZED")
+            self.assertEqual(n_err[0].status_code, 409)
+
+            # 2. [P1-2] start_stream inline chunk failure: deterministic -> recall + cleanup active; uncertain -> no blind recall
+            in_dir = Path(tmp) / "inline_fail"
+            ops: list[str] = []
+            fail_mode = ["biz"]
+
+            def req_inline(method: str, url: str, **kw: Any) -> FakeResponse:
+                ops.append(method)
+                if "/user_info" in url:
+                    return FakeResponse(200, {"code": 0, "data": {"open_id": "ou_self"}})
+                if method == "POST" and "/im/v1/messages" in url:
+                    return FakeResponse(200, {"code": 0, "msg": "ok", "data": {"message_id": f"om_inl_{len(ops)}"}})
+                if method == "PATCH" and "/im/v1/messages/" in url:
+                    if fail_mode[0] == "biz":
+                        return FakeResponse(400, {"code": 230001, "msg": "bad param"})
+                    raise TimeoutError("patch read timed out")
+                return FakeResponse(200, {"code": 0, "msg": "ok", "data": {}})
+
+            svc_i = make_openapi_service(in_dir, req_inline, env=UserOpenApiEnvConfig(enabled=True, user_access_token="u-1"))
+            with self.assertRaises(UserOpenApiServiceError) as ctx_biz:
+                svc_i.start_stream({"title": "内联失败", "chunks": ["hello"]})
+            self.assertEqual(ops, ["GET", "POST", "PATCH", "DELETE"])
+            det = ctx_biz.exception.details or {}
+            self.assertTrue(det.get("delivered"))
+            self.assertTrue(str(det.get("stream_id", "")).startswith("uos_"))
+            self.assertTrue(str(det.get("message_id", "")).startswith("om_inl_"))
+            self.assertTrue((det.get("cleanup") or {}).get("ok"))
+            reg_disk = json.loads((in_dir / "user_openapi_streams.json").read_text(encoding="utf-8"))
+            self.assertNotIn(det["stream_id"], reg_disk.get("active", {}))
+            with self.assertRaises(UserOpenApiServiceError) as ctx_re:
+                svc_i.update_stream(det["stream_id"], {"content": "after recall"})
+            self.assertEqual(ctx_re.exception.status_code, 409)
+
+            ops.clear()
+            fail_mode[0] = "uncertain"
+            with self.assertRaises(UserOpenApiServiceError) as ctx_unc:
+                svc_i.start_stream({"title": "内联不确定", "chunks": ["hello"]})
+            self.assertEqual(ops, ["POST", "PATCH"])  # NO blind DELETE on uncertain error!
+            det_u = ctx_unc.exception.details or {}
+            self.assertTrue(det_u.get("delivered"))
+            self.assertEqual((det_u.get("cleanup") or {}).get("skipped_reason"), "uncertain_delivery")
+
+            # 3. [P1-3] Real multi-process (6 OS processes) concurrent stream PATCH throttle >= 215ms
+            mp_dir = Path(tmp) / "mp_throttle"
+            svc_mp = make_openapi_service(
+                mp_dir,
+                lambda m, u, **kw: FakeResponse(200, {"code": 0, "msg": "ok", "data": {"open_id": "ou_mp"} if "/user_info" in u else {"message_id": "om_mp_1"}}),
+                env=UserOpenApiEnvConfig(enabled=True, user_access_token="u-1"),
+            )
+            mp_sid = svc_mp.start_stream({"title": "多进程节流", "finalize": False})["stream_id"]
+            log_file = mp_dir / "patch_times.log"
+            worker_code = (
+                "import os, sys, time; from pathlib import Path; os.environ['LARKX_NO_DOTENV']='1'\n"
+                "from larkx.openapi.config import UserOpenApiEnvConfig\n"
+                "from tests._openapi_helpers import FakeResponse, make_openapi_service\n"
+                "def req(m, u, **kw):\n"
+                "    if m=='PATCH': open(sys.argv[3], 'a').write(f'{time.monotonic():.6f}\\n')\n"
+                "    return FakeResponse(200, {'code': 0, 'msg': 'ok', 'data': {}})\n"
+                "svc = make_openapi_service(Path(sys.argv[1]), req, env=UserOpenApiEnvConfig(enabled=True, user_access_token='u-1'), sleep_fn=time.sleep)\n"
+                "print(svc.update_stream(sys.argv[2], {'content': f'p-{os.getpid()}', 'finalize': False})['version'])\n"
+            )
+            procs = [
+                subprocess.Popen([sys.executable, "-c", worker_code, str(mp_dir), mp_sid, str(log_file)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                for _ in range(6)
+            ]
+            versions_mp = []
+            for p in procs:
+                out, err = p.communicate(timeout=20)
+                self.assertEqual(p.returncode, 0, msg=f"worker stderr: {err}")
+                versions_mp.append(int(out.strip()))
+            self.assertEqual(sorted(versions_mp), [2, 3, 4, 5, 6, 7])
+            ts_list = sorted(float(line) for line in log_file.read_text(encoding="utf-8").splitlines() if line.strip())
+            self.assertEqual(len(ts_list), 6)
+            min_gap_ms = min((ts_list[i + 1] - ts_list[i]) * 1000.0 for i in range(len(ts_list) - 1))
+            self.assertGreaterEqual(min_gap_ms, 215.0, msg=f"cross-process PATCH gap too small: {min_gap_ms:.2f}ms")
+
+    def test_self_card_probe_and_offline_validate(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            def req(method: str, url: str, **kw: Any) -> FakeResponse:
+                if "/user_info" in url:
+                    return FakeResponse(200, {"code": 0, "data": {"open_id": "ou_self"}})
+                if method == "POST" and "/im/v1/messages" in url:
+                    return FakeResponse(200, {"code": 0, "msg": "ok", "data": {"message_id": "om_probe_1"}})
+                if method == "PATCH" and "/im/v1/messages/" in url:
+                    return FakeResponse(200, {"code": 0, "msg": "ok", "data": {}})
                 if method == "DELETE" and "/im/v1/messages/" in url:
-                    return _FakeResponse(400, {"code": 230011, "msg": "recall failed"})
-                return _FakeResponse(200, {"code": 0, "msg": "ok", "data": {}})
+                    return FakeResponse(400, {"code": 230011, "msg": "recall failed"})
+                return FakeResponse(200, {"code": 0, "msg": "ok", "data": {}})
 
-            svc = self._make_service(tmp, req, env=UserOpenApiEnvConfig(enabled=True, user_access_token="u-1"))
+            svc = make_openapi_service(tmp, req, env=UserOpenApiEnvConfig(enabled=True, user_access_token="u-1"))
 
-            # Callback event_id persistent dedup
-            ev = {"event_id": "ev_dup_1", "operator": {"open_id": "ou_1"}, "context": {"open_message_id": "om_1"}, "action": {"tag": "button"}}
-            svc.record_callback_event(ev)
-            svc.record_callback_event(ev)
-            self.assertEqual(len(svc.list_callbacks()["items"]), 1)
-
-            # Probe skipped (missing chat_id) => ok=False, status="skipped"
-            p_skip = svc.probe({"probes": ["group_without_bot"]})
-            self.assertFalse(p_skip["ok"])
-            self.assertEqual(p_skip["status"], "skipped")
-
-            # Probe cleanup failure => ok=False!
+            # Probe cleanup failure => ok=False
             p_fail_clean = svc.probe({"probes": ["self_card"], "cleanup": True})
             self.assertFalse(p_fail_clean["ok"])
             self.assertEqual(p_fail_clean["results"][0]["cleanup_status"], "failed")
 
-            # Offline validate catches CardValidationError cleanly instead of raising 500
-            bad_val = svc.validate({
-                "preset": {
-                    "kind": "table",
-                    "columns": [{"name": "a", "display_name": "A"}],
-                    "rows": [{"a": "1", "undeclared": "x"}],
-                }
-            })
-            self.assertFalse(bad_val["valid"])
-            self.assertEqual(bad_val["diagnostics"][0]["code"], "USER_OPEN_API_INVALID_TABLE")
+            # Offline validate catches invalid presets & whitespace template/card_id cleanly
+            for bad_payload in (
+                {"preset": {"kind": "table", "columns": [], "rows": []}},
+                {"card": {"kind": "raw", "card": None}},
+                {"card": {"kind": "template", "template_id": "   "}},
+                {"card": {"kind": "card_id", "card_id": "   "}},
+                {"card": {"kind": "markdown", "markdown": "   "}},
+                {"card": {"kind": "unknown_kind"}},
+            ):
+                r_bad = svc.validate(bad_payload)
+                self.assertFalse(r_bad["valid"], msg=f"should reject {bad_payload}")
+                self.assertEqual(r_bad["diagnostics"][0]["code"], "USER_OPEN_API_INVALID_CARD")
+
+            self.assertTrue(svc.validate({"card": {"kind": "template", "template_id": "AAq123"}})["valid"])
+            self.assertTrue(svc.validate({"card": {"kind": "card_id", "card_id": "ck_123"}})["valid"])
 
     def test_client_cmd_5922_codec_halving_crypto_and_decoder_helpers(self) -> None:
-        # Protobuf wire codec round-trip for cmd=5922
         req_bytes = encode_pull_chat_open_id_request(["7400000001", "7400000002"])
         self.assertTrue(len(req_bytes) > 0)
 
-        # Build synthetic PullChatOpenIDByIdsResponse payload: map<int64, string> field 1
         def _varint(v: int) -> bytes:
             out = bytearray()
             while True:
@@ -428,10 +552,7 @@ class TestOpenApiServiceAndClientHooks(unittest.TestCase):
         resp_payload = b"\x0a" + _varint(len(entry)) + entry
         self.assertEqual(decode_pull_chat_open_id_response(resp_payload), {"7400000001": "oc_abc1234567890"})
 
-        # Test HTTP 400 halving on LarkClient without real auth
         client = LarkClient.__new__(LarkClient)
-        from collections import OrderedDict
-        from loguru import logger
         client.log = logger
         client._open_chat_ids = OrderedDict()
         client._open_chat_untranslatable = OrderedDict()
@@ -440,7 +561,6 @@ class TestOpenApiServiceAndClientHooks(unittest.TestCase):
         client.get_chat_info = lambda cid: {"isCrypto": cid == "999"}  # type: ignore[method-assign]
 
         def fake_gateway_post(pkt: P.Packet) -> bytes:
-            # Reject batch if bad id 7400000002 is inside
             bad_encoded = b"\x08" + _varint(7400000002)
             if bad_encoded in pkt.payload:
                 err_resp = requests.Response()
@@ -454,24 +574,23 @@ class TestOpenApiServiceAndClientHooks(unittest.TestCase):
         mapped = client.translate_open_chat_ids(["7400000001", "7400000002"])
         self.assertEqual(mapped, {"7400000001": "oc_abc1234567890"})
         self.assertEqual(client.get_open_chat_id("7400000001"), "oc_abc1234567890")
-        self.assertIsNone(client.get_open_chat_id("7400000002"))  # negative cached
+        self.assertIsNone(client.get_open_chat_id("7400000002"))
         self.assertTrue(client.is_crypto_chat("999"))
         self.assertFalse(client.is_crypto_chat("888"))
 
-        # Decoder helpers: extract_text_hint_for_open_id strips @mention; extract_card_echo_text handles 4 ways
-        hint = decoders.extract_text_hint_for_open_id({"msg_type": 4, "content": "@张三 你好，帮我看下日志"})
-        self.assertEqual(hint, "你好，帮我看下日志")
-
+        # Decoder helpers
+        self.assertEqual(
+            decoders.extract_text_hint_for_open_id({"msg_type": 4, "content": "@chovey 你好，帮我看下日志"}),
+            "你好，帮我看下日志",
+        )
         card_json = json.dumps({"schema": "2.0", "body": {"elements": [{"tag": "markdown", "content": "**结果**：OK"}]}})
         self.assertEqual(decoders.extract_card_echo_text({"jsonCard": card_json}), "结果：OK")
         self.assertEqual(decoders.extract_card_echo_text({"openCardContent": card_json.encode("utf-8")}), "结果：OK")
         self.assertEqual(decoders.extract_card_echo_text({"cardHeader": {"title": "标题"}, "cardDesc": "描述"}), "标题 描述")
-
-        # P1-2: non-text IMAGE message returns empty text hint (never synthetic summary)
         self.assertEqual(decoders.extract_text_hint_for_open_id({"msg_type": 5, "content": "[图片] imageKey=img_v3_abc"}), "")
-        # P1-10 & P2-4: decoders crypto variants & client info=None fail-closed + Packet.status!=0 no 6h ban
         self.assertTrue(decoders.is_crypto_chat({"supportView": "VIEW_CRYPTO"}))
         self.assertTrue(decoders.is_crypto_chat({"cryptoChatInfo": {"enabled": True}}))
+
         client.get_chat_info = lambda cid: None  # type: ignore[method-assign]
         self.assertTrue(client.is_crypto_chat("777"))
         self.assertNotIn("777", client._crypto_chats)
@@ -487,74 +606,27 @@ class TestOpenApiServiceAndClientHooks(unittest.TestCase):
             client.translate_open_chat_ids(["7400000099"])
         self.assertFalse(client._is_open_chat_untranslatable("7400000099"))
 
-        # P2-7: truncated protobuf map entry raises ValueError
-        bad_payload = b"\x0a\x06\x08\x7b\x12\x63ab"
         with self.assertRaises(ValueError):
-            decode_pull_chat_open_id_response(bad_payload)
+            decode_pull_chat_open_id_response(b"\x0a\x06\x08\x7b\x12\x63ab")
 
-    def test_r1_service_uncertain_5xx_cross_process_stream_url_lint_tat_redaction_and_nonblocking_ws(self) -> None:
-        from larkx.openapi.service import _strip_images_from_card_node
-        from larkx.openapi.stand_in_card import is_uncertain_card_delivery_error
-        from larkx.openapi.transport import UserOpenApiError
-
+    def test_uncertain_5xx_url_lint_refresh_disabled_and_read_error_isolation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            # P1-2 / P1-6: mapped 503 with custom code & 408 & TimeoutError are uncertain!
-            svc_err = UserOpenApiService(
-                account_id="default",
-                data_dir=Path(tmp) / "err",
-                env_config=UserOpenApiEnvConfig(enabled=True, user_access_token="u-1"),
-                transport=UserOpenApiTransport(request_fn=lambda m, u, **kw: _FakeResponse(200, {"code": 0, "data": {}})),
-                sleep_fn=lambda _s: None,
+            svc = make_openapi_service(
+                Path(tmp) / "err",
+                lambda m, u, **kw: FakeResponse(200, {"code": 0, "data": {}}),
+                env=UserOpenApiEnvConfig(enabled=True, user_access_token="u-1"),
             )
-            mapped_503 = svc_err._map_error(UserOpenApiError(action="send", code=99991400, msg="unavailable", http_status=503), ())
-            mapped_408 = svc_err._map_error(UserOpenApiError(action="send", code=123, msg="timeout", http_status=408), ())
-            mapped_to = svc_err._map_error(TimeoutError("read timed out"), ())
-            self.assertTrue(is_uncertain_card_delivery_error(mapped_503))
-            self.assertTrue(is_uncertain_card_delivery_error(mapped_408))
-            self.assertTrue(is_uncertain_card_delivery_error(mapped_to))
+            self.assertTrue(is_uncertain_card_delivery_error(svc._map_error(UserOpenApiError(action="send", code=99991400, msg="unavailable", http_status=503), ())))
+            self.assertTrue(is_uncertain_card_delivery_error(svc._map_error(UserOpenApiError(action="send", code=123, msg="timeout", http_status=408), ())))
+            self.assertTrue(is_uncertain_card_delivery_error(svc._map_error(TimeoutError("read timed out"), ())))
 
-            # P1-7: _strip_images_from_card_node strips BOTH external URL and expired img_v3_*
             node = {"body": {"elements": [{"tag": "markdown", "content": "![](https://bad.com/a.png) and ![alt](img_v3_expired_123)"}]}}
             cleaned, changed = _strip_images_from_card_node(node)
             self.assertTrue(changed)
             self.assertNotIn("img_v3_expired_123", cleaned["body"]["elements"][0]["content"])
 
-            # P1-8: Cross-process stream persistence (service 1 starts, brand-new service 2 updates & finalizes)
-            stream_dir = Path(tmp) / "stream"
-            def req_stream(method: str, url: str, **kw: Any) -> _FakeResponse:
-                if "/user_info" in url:
-                    return _FakeResponse(200, {"code": 0, "data": {"open_id": "ou_s"}})
-                if method == "POST" and "/im/v1/messages" in url:
-                    return _FakeResponse(200, {"code": 0, "msg": "ok", "data": {"message_id": "om_sp_1"}})
-                return _FakeResponse(200, {"code": 0, "msg": "ok", "data": {}})
-
-            s1 = UserOpenApiService(
-                account_id="default",
-                data_dir=stream_dir,
-                env_config=UserOpenApiEnvConfig(enabled=True, user_access_token="u-1"),
-                transport=UserOpenApiTransport(request_fn=req_stream),
-                sleep_fn=lambda _s: None,
-            )
-            started = s1.start_stream({"mode": "patch", "title": "跨进程", "finalize": False})
-            sid = started["stream_id"]
-
-            s2 = UserOpenApiService(
-                account_id="default",
-                data_dir=stream_dir,
-                env_config=UserOpenApiEnvConfig(enabled=True, user_access_token="u-1"),
-                transport=UserOpenApiTransport(request_fn=req_stream),
-                sleep_fn=lambda _s: None,
-            )
-            upd = s2.update_stream(sid, {"content": "第2进程更新", "finalize": True})
-            self.assertTrue(upd["finalized"])
-            self.assertEqual(upd["sequence"], 2)
-            with self.assertRaises(UserOpenApiServiceError) as ctx_409:
-                s2.update_stream(sid, {"content": "late"})
-            self.assertEqual(ctx_409.exception.status_code, 409)
-
-            # P2-2: raw card with javascript: URL rejected on send; invalid validate card returns valid=False
             with self.assertRaises(UserOpenApiServiceError) as ctx_url:
-                s1.send({
+                svc.send({
                     "receive_id_type": "self",
                     "card": {
                         "kind": "raw",
@@ -566,231 +638,215 @@ class TestOpenApiServiceAndClientHooks(unittest.TestCase):
                     },
                 })
             self.assertEqual(ctx_url.exception.code, "USER_OPEN_API_INVALID_CARD_URL")
-            val_bad = s1.validate({"card": {"kind": "raw", "card": None}})
-            self.assertFalse(val_bad["valid"])
 
-            # P2-3: refresh_token requires enabled=True
-            s_off = UserOpenApiService(
-                account_id="default",
-                data_dir=Path(tmp) / "off_ref",
-                env_config=UserOpenApiEnvConfig(enabled=False, app_id="cli_1", app_secret="sec_1", refresh_token="r-1"),
-                transport=UserOpenApiTransport(request_fn=req_stream),
-                sleep_fn=lambda _s: None,
+            s_off = make_openapi_service(
+                Path(tmp) / "off_ref",
+                lambda m, u, **kw: FakeResponse(200, {"code": 0, "data": {}}),
+                env=UserOpenApiEnvConfig(enabled=False, app_id="cli_1", app_secret="sec_1", refresh_token="r-1"),
             )
             with self.assertRaises(UserOpenApiServiceError) as ctx_off:
                 s_off.refresh_token()
             self.assertEqual(ctx_off.exception.code, "USER_OPEN_API_DISABLED")
 
-            # P2-6: _with_valid_uat(record_last_error=False) refresh error does NOT overwrite write last_error
-            s_iso = UserOpenApiService(
-                account_id="default",
-                data_dir=Path(tmp) / "iso",
-                env_config=UserOpenApiEnvConfig(enabled=True, app_id="cli_1", app_secret="sec_1", refresh_token="r-bad"),
-                transport=UserOpenApiTransport(request_fn=lambda m, u, **kw: _FakeResponse(400, {"code": 99991668, "msg": "bad refresh"})),
-                sleep_fn=lambda _s: None,
+            s_iso = make_openapi_service(
+                Path(tmp) / "iso",
+                lambda m, u, **kw: FakeResponse(400, {"code": 99991668, "msg": "bad refresh"}),
+                env=UserOpenApiEnvConfig(enabled=True, app_id="cli_1", app_secret="sec_1", refresh_token="r-bad"),
             )
             s_iso._last_error = "existing write error"
             with self.assertRaises(UserOpenApiServiceError):
                 s_iso._with_valid_uat(s_iso.resolved_config(), lambda u, sec: {}, record_last_error=False)
             self.assertEqual(s_iso._last_error, "existing write error")
 
-            # P2-4: start_stream(finalize=True) fallback re-send failure preserves previous_recall & does not double recall
-            recall_ids: list[str] = []
-            send_count = [0]
-
-            def req_fb_fail(method: str, url: str, **kw: Any) -> _FakeResponse:
-                if "/tenant_access_token" in url:
-                    return _FakeResponse(200, {"code": 0, "tenant_access_token": "t-secret-xyz", "expire": 7200})
-                if "/user_info" in url:
-                    return _FakeResponse(200, {"code": 0, "data": {"open_id": "ou_s"}})
-                if "/cardkit/v1/cards" in url and method == "POST":
-                    return _FakeResponse(200, {"code": 0, "msg": "ok", "data": {"card_id": "ck_fb_1"}})
-                if "/settings" in url:
-                    return _FakeResponse(400, {"code": 99991672, "msg": "no cardkit perm with t-secret-xyz"})
-                if method == "DELETE" and "/im/v1/messages/" in url:
-                    recall_ids.append(url.rsplit("/", 1)[-1])
-                    return _FakeResponse(200, {"code": 0, "msg": "ok", "data": {}})
-                if method == "POST" and "/im/v1/messages" in url:
-                    send_count[0] += 1
-                    if send_count[0] == 1:
-                        return _FakeResponse(200, {"code": 0, "msg": "ok", "data": {"message_id": "om_ck_1"}})
-                    return _FakeResponse(400, {"code": 230002, "msg": "fallback send failed"})
-                return _FakeResponse(200, {"code": 0, "msg": "ok", "data": {}})
-
-            s_fb = UserOpenApiService(
-                account_id="default",
-                data_dir=Path(tmp) / "fb",
-                env_config=UserOpenApiEnvConfig(enabled=True, app_id="cli_1", app_secret="sec_1", user_access_token="u-1"),
-                transport=UserOpenApiTransport(request_fn=req_fb_fail),
-                sleep_fn=lambda _s: None,
-            )
-            with self.assertRaises(UserOpenApiServiceError) as ctx_fb:
-                s_fb.start_stream({"mode": "cardkit", "finalize": True})
-            self.assertEqual(recall_ids, ["om_ck_1"])  # recalled ONCE, not twice!
-            self.assertEqual((ctx_fb.exception.details or {}).get("previous_message_id"), "om_ck_1")
-            self.assertTrue(((ctx_fb.exception.details or {}).get("previous_recall") or {}).get("ok"))
-
-            # P1-11: sync_callback_listener does NOT block hot-disable during slow WS handshake
-            hs_started = threading.Event()
-            hs_release = threading.Event()
-            closed_flag = [False]
-
-            class _SlowWS:
-                def __init__(self, **kw: Any) -> None:
-                    self._connected = False
-
-                def start(self) -> None:
-                    hs_started.set()
-                    hs_release.wait(timeout=5.0)
-                    self._connected = True
-
-                def connected(self) -> bool:
-                    return self._connected and not closed_flag[0]
-
-                def close(self) -> None:
-                    closed_flag[0] = True
-                    hs_release.set()
-
-            s_ws = UserOpenApiService(
-                account_id="default",
-                data_dir=Path(tmp) / "ws_nonblock",
-                env_config=UserOpenApiEnvConfig(enabled=True, app_id="cli_1", app_secret="sec_1", callback_listener_enabled=True),
-                ws_client_factory=lambda **kw: _SlowWS(**kw),
-                sleep_fn=lambda _s: None,
-            )
-            t_start = threading.Thread(target=s_ws.start)
-            t_start.start()
-            self.assertTrue(hs_started.wait(timeout=2.0))
-            t0 = time.monotonic()
-            s_ws.update_config({"enabled": False})
-            elapsed = time.monotonic() - t0
-            t_start.join(timeout=2.0)
-            self.assertLess(elapsed, 0.5)
-            self.assertTrue(closed_flag[0])
-            self.assertIsNone(s_ws._socket)
-
-    def test_r2_cross_process_cardkit_to_patch_monotonic_seq_cardkit_echo_fp_and_validate_kinds(self) -> None:
+    def test_r2_r3_blind_review_all_fixes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            # P1-1 & P2-1: Cross-process CardKit -> PATCH fallback keeps sequence monotonic and svc1 adopts PATCH!
-            stream_dir = Path(tmp) / "r2_stream"
-            fail_cardkit_stream = [False]
-            patched_ids: list[str] = []
-            cardkit_stream_calls: list[int] = []
-            recorded_echo_fps: list[str] = []
-            msg_counter = [0]
+            env1 = UserOpenApiEnvConfig(enabled=True, user_access_token="u-1")
+            card_min = {"card": {"kind": "raw", "card": {"schema": "2.0", "body": {"elements": [{"tag": "markdown", "content": "ok"}]}}}}
 
-            def req_r2(method: str, url: str, **kw: Any) -> _FakeResponse:
-                body = kw.get("json") or {}
-                if "/tenant_access_token" in url:
-                    return _FakeResponse(200, {"code": 0, "tenant_access_token": "t-r2", "expire": 7200})
+            # 1. [P1-A] Public start_stream concurrent finalize between chunks MUST NOT recall final card
+            p1a_dir, ops_a, did_fin = Path(tmp) / "p1a", [], [False]
+
+            def req_a(method: str, url: str, **kw: Any) -> FakeResponse:
+                ops_a.append(method)
                 if "/user_info" in url:
-                    return _FakeResponse(200, {"code": 0, "data": {"open_id": "ou_r2"}})
-                if "/cardkit/v1/cards" in url and method == "POST":
-                    return _FakeResponse(200, {"code": 0, "msg": "ok", "data": {"card_id": "ck_r2_1"}})
-                if "/elements/" in url and method == "PUT":
-                    if fail_cardkit_stream[0]:
-                        return _FakeResponse(400, {"code": 99991672, "msg": "no cardkit perm"})
-                    cardkit_stream_calls.append(int(body.get("sequence", 0)))
-                    return _FakeResponse(200, {"code": 0, "msg": "ok", "data": {}})
-                if method == "POST" and "/im/v1/messages" in url:
-                    msg_counter[0] += 1
-                    return _FakeResponse(200, {"code": 0, "msg": "ok", "data": {"message_id": f"om_r2_{msg_counter[0]}"}})
-                if method == "PATCH" and "/im/v1/messages/" in url:
-                    patched_ids.append(url.rsplit("/", 1)[-1])
-                    return _FakeResponse(200, {"code": 0, "msg": "ok", "data": {}})
-                return _FakeResponse(200, {"code": 0, "msg": "ok", "data": {}})
+                    return FakeResponse(200, {"code": 0, "data": {"open_id": "ou_self"}})
+                return FakeResponse(200, {"code": 0, "msg": "ok", "data": {"message_id": "om_p1a"} if method == "POST" else {}})
 
-            echo_hooks = (
-                lambda cid, u, fp, inf: (recorded_echo_fps.append(fp), len(recorded_echo_fps))[1],
-                lambda eid, **kw: None,
+            svc_a2 = make_openapi_service(p1a_dir, req_a, env=env1)
+
+            def hook_sleep(sec: float) -> None:
+                if sec >= 0.9 and not did_fin[0]:
+                    did_fin[0] = True
+                    sid_live = next(iter(json.loads((p1a_dir / "user_openapi_streams.json").read_text(encoding="utf-8"))["active"]))
+                    self.assertTrue(svc_a2.update_stream(sid_live, {"content": "CONCURRENT_FINAL", "finalize": True})["finalized"])
+
+            svc_a1 = make_openapi_service(p1a_dir, req_a, env=env1, sleep_fn=hook_sleep)
+            with self.assertRaises(UserOpenApiServiceError) as ctx_a:
+                svc_a1.start_stream({"title": "并发终卡", "chunks": ["one", "two"], "chunk_delay_ms": 1000})
+            self.assertEqual(ctx_a.exception.code, "USER_OPEN_API_STREAM_FINALIZED")
+            self.assertNotIn("DELETE", ops_a)
+            self.assertEqual(
+                (ctx_a.exception.details or {}).get("cleanup"),
+                {"attempted": False, "ok": False, "skipped_reason": "stream_already_advanced_or_finalized"},
             )
 
-            svc1 = UserOpenApiService(
-                account_id="default",
-                data_dir=stream_dir,
-                env_config=UserOpenApiEnvConfig(enabled=True, app_id="cli_1", app_secret="sec_1", user_access_token="u-1"),
-                transport=UserOpenApiTransport(request_fn=req_r2),
-                echo_hooks=echo_hooks,
-                sleep_fn=lambda _s: None,
+            # 2. [P1-B] Uncertain finalize blocks non-finalize 409, allows idempotent finalize retry
+            b_mode, b_patches = ["timeout"], []
+
+            def req_b(method: str, url: str, **kw: Any) -> FakeResponse:
+                if "/user_info" in url:
+                    return FakeResponse(200, {"code": 0, "data": {"open_id": "ou_self"}})
+                if method == "PATCH":
+                    b_patches.append(json.loads(kw["json"]["content"])["body"]["elements"][0]["content"])
+                    if b_mode[0] == "timeout":
+                        raise TimeoutError("lost after apply")
+                return FakeResponse(200, {"code": 0, "msg": "ok", "data": {"message_id": "om_p1b"} if method == "POST" else {}})
+
+            svc_b = make_openapi_service(Path(tmp) / "p1b", req_b, env=env1)
+            sid_b = svc_b.start_stream({"title": "不确定终结", "finalize": False})["stream_id"]
+            with self.assertRaises(UserOpenApiServiceError) as ctx_b1:
+                svc_b.update_stream(sid_b, {"content": "FINAL_APPLIED", "finalize": True})
+            self.assertTrue(ctx_b1.exception.uncertain)
+            with self.assertRaises(UserOpenApiServiceError) as ctx_b2:
+                svc_b.update_stream(sid_b, {"content": "OLD_RUNNING", "finalize": False})
+            self.assertEqual(ctx_b2.exception.status_code, 409)
+            self.assertEqual(b_patches, ["FINAL_APPLIED"])  # OLD_RUNNING never hit transport
+            b_mode[0] = "ok"
+            self.assertTrue(svc_b.update_stream(sid_b, {"content": "FINAL_CONVERGED", "finalize": True})["finalized"])
+            self.assertEqual(b_patches, ["FINAL_APPLIED", "FINAL_CONVERGED"])
+
+            # 3. [P1-C] Invalid-image retry & UAT refresh retry both throttle >= 220ms between real PATCHes
+            now_c, sleeps_c, img_calls = [10_000_000], [], [0]
+
+            def req_img(method: str, url: str, **kw: Any) -> FakeResponse:
+                img_calls[0] += 1
+                if img_calls[0] == 1:
+                    return FakeResponse(400, {"code": 230099, "msg": "invalid card image key 200570"})
+                return FakeResponse(200, {"code": 0, "msg": "ok", "data": {}})
+
+            svc_img = make_openapi_service(Path(tmp) / "p1c_img", req_img, env=env1, now_box=now_c, sleep_fn=sleeps_c.append)
+            svc_img.patch("om_img", {"card": {"kind": "raw", "card": {"schema": "2.0", "body": {"elements": [{"tag": "img", "img_key": "img_bad"}, {"tag": "markdown", "content": "hi"}]}}}})
+            self.assertEqual(img_calls[0], 2)
+            self.assertTrue(any(s >= 0.219 for s in sleeps_c), msg=f"got {sleeps_c}")
+
+            sleeps_r, ref_patches = [], [0]
+
+            def req_ref(method: str, url: str, **kw: Any) -> FakeResponse:
+                if "/oauth/token" in url:
+                    return FakeResponse(200, {"code": 0, "access_token": "u-new", "refresh_token": "r-new", "expires_in": 7200})
+                ref_patches[0] += 1
+                return FakeResponse(400, {"code": 99991663, "msg": "token expired"}) if ref_patches[0] == 1 else FakeResponse(200, {"code": 0, "msg": "ok", "data": {}})
+
+            svc_ref = make_openapi_service(
+                Path(tmp) / "p1c_ref", req_ref,
+                env=UserOpenApiEnvConfig(enabled=True, user_access_token="u-old", refresh_token="r-1", app_id="cli_1", app_secret="sec_1"),
+                now_box=now_c, sleep_fn=sleeps_r.append,
             )
-            svc2 = UserOpenApiService(
-                account_id="default",
-                data_dir=stream_dir,
-                env_config=UserOpenApiEnvConfig(enabled=True, app_id="cli_1", app_secret="sec_1", user_access_token="u-1"),
-                transport=UserOpenApiTransport(request_fn=req_r2),
-                echo_hooks=echo_hooks,
-                sleep_fn=lambda _s: None,
+            svc_ref.patch("om_ref", card_min)
+            self.assertEqual(ref_patches[0], 2)
+            self.assertTrue(any(s >= 0.219 for s in sleeps_r), msg=f"got {sleeps_r}")
+
+            # 4. [P2-A] Clock rollback 3600s MUST bound sleep <= 0.22s & prune future dirty keys
+            clock_box, skew_sleeps, skew_dir = [10_000_000], [], Path(tmp) / "p2a_skew"
+            svc_skew = make_openapi_service(
+                skew_dir, lambda m, u, **kw: FakeResponse(200, {"code": 0, "msg": "ok", "data": {}}),
+                env=env1, now_box=clock_box, sleep_fn=skew_sleeps.append,
             )
+            svc_skew.patch("om_skew", card_min)
+            (skew_dir / "user_openapi_patch_throttle.json").write_text(
+                json.dumps({"om_skew": 10000.0, "om_dirty_future": 99999.0}), encoding="utf-8"
+            )
+            clock_box[0] = 6_400_000  # -3600s clock rollback
+            svc_skew.patch("om_skew", card_min)
+            self.assertEqual(len(skew_sleeps), 1)
+            self.assertLessEqual(skew_sleeps[0], 0.221)
+            self.assertGreater(skew_sleeps[0], 0.0)
+            stamps_after = json.loads((skew_dir / "user_openapi_patch_throttle.json").read_text(encoding="utf-8"))
+            self.assertNotIn("om_dirty_future", stamps_after)
 
-            started = svc1.start_stream({"mode": "cardkit", "title": "流式", "initial_content": "初始内容", "finalize": False})
-            sid = started["stream_id"]
-            # P2-1: CardKit card_id send MUST record non-empty content fingerprint!
-            self.assertTrue(len(recorded_echo_fps) >= 1 and len(recorded_echo_fps[0]) == 64)
+            # 5. [P2-C] 30-combination HTTP status x body matrix (10 statuses x 3 bodies)
+            bodies: list[Any] = [
+                {"code": 0, "msg": "ok", "data": {"message_id": "om_mat"}},
+                {},
+                "<html>gateway error</html>",
+            ]
+            for st in (200, 201, 202, 299, 400, 403, 408, 429, 500, 502):
+                for idx_b, body in enumerate(bodies):
+                    def _mk_req(status: int = st, payload: Any = body) -> Any:
+                        def _fn(m: str, u: str, **kw: Any) -> FakeResponse:
+                            return FakeResponse(status, payload, headers={"x-tt-logid": f"lg_{status}_{idx_b}", "content-type": "text/html" if isinstance(payload, str) else "application/json"})
+                        return _fn
+                    tr = UserOpenApiTransport(request_fn=_mk_req())
+                    if st == 200 and idx_b == 0:
+                        res = tr.send_message("https://open.feishu.cn", "u-1", receive_id_type="open_id", receive_id="ou_1", msg_type="interactive", content="{}")
+                        self.assertEqual(res.data["message_id"], "om_mat")
+                        continue
+                    with self.assertRaises(UserOpenApiError, msg=f"st={st} body_idx={idx_b}") as ctx_m:
+                        tr.send_message("https://open.feishu.cn", "u-1", receive_id_type="open_id", receive_id="ou_1", msg_type="interactive", content="{}")
+                    err_m = ctx_m.exception
+                    mapped_m = svc_skew._map_error(err_m, (), record_last_error=False)
+                    if st in (400, 403, 429):
+                        self.assertFalse(is_uncertain_card_delivery_error(err_m), msg=f"4xx must be deterministic: st={st} body={idx_b}")
+                        self.assertFalse(mapped_m.uncertain, msg=f"mapped 4xx must be deterministic: st={st} body={idx_b}")
+                        self.assertEqual(mapped_m.status_code, st)
+                    else:
+                        self.assertTrue(is_uncertain_card_delivery_error(err_m), msg=f"must be uncertain: st={st} body={idx_b}")
+                        self.assertTrue(mapped_m.uncertain, msg=f"mapped must be uncertain: st={st} body={idx_b}")
 
-            u1 = svc1.update_stream(sid, {"content": "chunk 1", "finalize": False})
-            u2 = svc1.update_stream(sid, {"content": "chunk 2", "finalize": False})
-            self.assertEqual((u1["sequence"], u2["sequence"]), (2, 3))
+            # 5b. [R3 P2-1] 24-combo explicit 4xx x uncertain-looking business codes + finalize rollback on HTTP 400 code=503
+            for st in (400, 403, 429):
+                for bcode in (0, -1, 2200, 230049, 500, 502, 503, 504):
+                    tr4 = UserOpenApiTransport(request_fn=lambda m, u, _s=st, _c=bcode, **kw: FakeResponse(_s, {"code": _c, "msg": "biz"}))
+                    with self.assertRaises(UserOpenApiError) as ctx_4:
+                        tr4.send_message("https://open.feishu.cn", "u-1", receive_id_type="open_id", receive_id="ou_1", msg_type="interactive", content="{}")
+                    mapped_4 = svc_skew._map_error(ctx_4.exception, (), record_last_error=False)
+                    self.assertFalse(is_uncertain_card_delivery_error(ctx_4.exception), msg=f"st={st} code={bcode}")
+                    self.assertFalse(mapped_4.uncertain, msg=f"st={st} code={bcode}")
+                    self.assertFalse(is_uncertain_card_delivery_error(mapped_4), msg=f"st={st} code={bcode}")
+                    self.assertEqual(mapped_4.status_code, st)
 
-            # svc2 triggers CardKit failure -> falls back to PATCH with strictly monotonic sequence (>3)!
-            fail_cardkit_stream[0] = True
-            fb = svc2.update_stream(sid, {"content": "chunk 3", "finalize": False})
-            self.assertEqual(fb["mode"], "patch")
-            self.assertTrue(fb["fallback_used"])
-            self.assertGreater(fb["sequence"], 3)
-            patch_msg_id = fb["message_id"]
-            self.assertNotEqual(patch_msg_id, "om_r2_1")
+            rb_mode = ["400_503"]
+            def req_rb(method: str, url: str, **kw: Any) -> FakeResponse:
+                if "/user_info" in url:
+                    return FakeResponse(200, {"code": 0, "data": {"open_id": "ou_self"}})
+                if method == "POST":
+                    return FakeResponse(200, {"code": 0, "msg": "ok", "data": {"message_id": "om_rb"}})
+                if method == "PATCH" and rb_mode[0] == "400_503":
+                    return FakeResponse(400, {"code": 503, "msg": "client err with 503 code"})
+                return FakeResponse(200, {"code": 0, "msg": "ok", "data": {}})
 
-            # svc1 MUST adopt disk PATCH fallback and patch live patch_msg_id (NEVER hit recalled om_r2_1!)
-            fail_cardkit_stream[0] = False
-            fin = svc1.update_stream(sid, {"content": "final", "finalize": True})
-            self.assertEqual(fin["mode"], "patch")
-            self.assertEqual(fin["message_id"], patch_msg_id)
-            self.assertGreater(fin["sequence"], fb["sequence"])
-            self.assertEqual(patched_ids, [patch_msg_id])
+            rb_dir = Path(tmp) / "r3_rb"
+            svc_rb = make_openapi_service(rb_dir, req_rb, env=UserOpenApiEnvConfig(enabled=True, user_access_token="u-1"))
+            sid_rb = svc_rb.start_stream({"title": "4xx回滚", "finalize": False})["stream_id"]
+            with self.assertRaises(UserOpenApiServiceError) as ctx_rb:
+                svc_rb.update_stream(sid_rb, {"content": "FIN", "finalize": True})
+            self.assertFalse(ctx_rb.exception.uncertain)
+            reg_rb = json.loads((rb_dir / "user_openapi_streams.json").read_text(encoding="utf-8"))["active"][sid_rb]
+            self.assertFalse(reg_rb.get("finalizing"))
+            self.assertFalse(reg_rb.get("finalizing_uncertain", False))
+            rb_mode[0] = "ok"
+            self.assertEqual(svc_rb.update_stream(sid_rb, {"content": "NEXT_OK", "finalize": False})["version"], 2)
 
-            # P2-3: validate() rejects invalid template / card_id / unknown kind wrapper dicts
-            for bad_card in (
-                {"kind": "template", "template_id": ""},
-                {"kind": "card_id", "card_id": None},
-                {"kind": "unknown_kind"},
-            ):
-                r_bad = svc1.validate({"card": bad_card})
-                self.assertFalse(r_bad["valid"], msg=f"should reject {bad_card}")
-                self.assertEqual(r_bad["diagnostics"][0]["code"], "USER_OPEN_API_INVALID_CARD")
-            self.assertTrue(svc1.validate({"card": {"kind": "template", "template_id": "AAq123"}})["valid"])
-            self.assertTrue(svc1.validate({"card": {"kind": "card_id", "card_id": "ck_123"}})["valid"])
+            # 6. [Nit] Recall failure preserves structured log_id / http_status / uncertain in cleanup
+            def req_nit(method: str, url: str, **kw: Any) -> FakeResponse:
+                if "/user_info" in url:
+                    return FakeResponse(200, {"code": 0, "data": {"open_id": "ou_self"}})
+                if method == "POST":
+                    return FakeResponse(200, {"code": 0, "msg": "ok", "data": {"message_id": "om_nit"}})
+                if method == "PATCH":
+                    return FakeResponse(400, {"code": 230001, "msg": "bad patch"})
+                if method == "DELETE":
+                    return FakeResponse(400, {"code": 230011, "msg": "cannot recall"}, headers={"x-tt-logid": "lg_recall_230011"})
+                return FakeResponse(200, {"code": 0, "msg": "ok", "data": {}})
 
-            # R3 Nit-1: Pure whitespace consistently rejected across template / card_id / markdown
-            for ws_card in (
-                {"kind": "template", "template_id": "   "},
-                {"kind": "card_id", "card_id": "   "},
-                {"kind": "markdown", "markdown": "   "},
-            ):
-                r_ws = svc1.validate({"card": ws_card})
-                self.assertFalse(r_ws["valid"], msg=f"should reject whitespace {ws_card}")
-
-            # R3 P2-1: Unrelated stream persistence on svc1 MUST NOT roll back newer stream state persisted by svc2!
-            st_a = svc1.start_stream({"mode": "cardkit", "title": "流A", "finalize": False})
-            sid_a = st_a["stream_id"]
-            # svc2 falls back sid_a to patch (seq > 1)
-            fail_cardkit_stream[0] = True
-            fb_a = svc2.update_stream(sid_a, {"content": "A降级", "finalize": False})
-            self.assertEqual(fb_a["mode"], "patch")
-            # svc1 creates an unrelated stream sid_b -> triggers _persist_streams_unlocked()
-            fail_cardkit_stream[0] = False
-            svc1.start_stream({"mode": "patch", "title": "流B", "finalize": False})
-            # Check disk AND svc1 memory: sid_a MUST still be mode="patch" with fb_a["message_id"]!
-            disk_after = json.loads((stream_dir / "user_openapi_streams.json").read_text(encoding="utf-8"))
-            self.assertEqual(disk_after["active"][sid_a]["mode"], "patch")
-            self.assertEqual(disk_after["active"][sid_a]["message_id"], fb_a["message_id"])
-            self.assertEqual(svc1._streams[sid_a].mode, "patch")
-
-            # R3 P2-2: Cross-process finalizing=False rollback sync prevents permanent 409 lockup
-            svc1._streams[sid_a].finalizing = True
-            disk_after["active"][sid_a]["finalizing"] = False
-            (stream_dir / "user_openapi_streams.json").write_text(json.dumps(disk_after), encoding="utf-8")
-            res_after_rb = svc1.update_stream(sid_a, {"content": "回滚后继续", "finalize": True})
-            self.assertTrue(res_after_rb["finalized"])
+            svc_nit = make_openapi_service(Path(tmp) / "nit", req_nit, env=UserOpenApiEnvConfig(enabled=True, user_access_token="u-1"))
+            with self.assertRaises(UserOpenApiServiceError) as ctx_nit:
+                svc_nit.start_stream({"title": "撤卡日志", "chunks": ["fail"]})
+            cl = (ctx_nit.exception.details or {}).get("cleanup") or {}
+            self.assertEqual(cl.get("code"), 230011)
+            self.assertEqual(cl.get("log_id"), "lg_recall_230011")
+            self.assertEqual(cl.get("http_status"), 400)
+            self.assertIs(cl.get("uncertain"), False)
 
 
 if __name__ == "__main__":

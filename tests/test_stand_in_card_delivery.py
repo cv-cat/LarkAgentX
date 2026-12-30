@@ -15,8 +15,6 @@ from larkx.agent.dispatcher import AgentDispatcher
 from larkx.config import load_config
 from larkx.openapi.config import UserOpenApiEnvConfig
 from larkx.openapi.harness import compute_stand_in_card_fingerprint
-from larkx.openapi.service import UserOpenApiService
-from larkx.openapi.transport import UserOpenApiTransport
 from larkx.openapi.turn_guard import (
     cleanup_turn_progress_card,
     deliver_agent_send_as_card,
@@ -24,14 +22,7 @@ from larkx.openapi.turn_guard import (
     start_turn_progress_card,
 )
 from larkx.storage import Storage
-
-
-class _FakeResponse:
-    def __init__(self, status_code: int, body: Any):
-        self.status_code = status_code
-        self.reason = "OK" if status_code == 200 else "ERR"
-        self.headers = {"content-type": "application/json", "x-tt-logid": "log_si_1"}
-        self.text = body if isinstance(body, str) else json.dumps(body, ensure_ascii=False)
+from tests._openapi_helpers import FakeResponse as _FakeResponse, make_openapi_service
 
 
 class _DummyBackend:
@@ -82,20 +73,8 @@ class TestStandInCardDelivery(unittest.TestCase):
                 api_calls.append(f"{method} {url}")
                 return _FakeResponse(200, {"code": 0, "data": {"items": []}})
 
-            svc_ready = UserOpenApiService(
-                account_id="default",
-                data_dir=Path(tmp),
-                env_config=UserOpenApiEnvConfig(enabled=True, user_access_token="u-ready"),
-                transport=UserOpenApiTransport(request_fn=req),
-                sleep_fn=lambda _s: None,
-            )
-            svc_disabled = UserOpenApiService(
-                account_id="default",
-                data_dir=Path(tmp) / "off",
-                env_config=UserOpenApiEnvConfig(enabled=False, user_access_token="u-ready"),
-                transport=UserOpenApiTransport(request_fn=req),
-                sleep_fn=lambda _s: None,
-            )
+            svc_ready = make_openapi_service(tmp, req, env=UserOpenApiEnvConfig(enabled=True, user_access_token="u-ready"))
+            svc_disabled = make_openapi_service(Path(tmp) / "off", req, env=UserOpenApiEnvConfig(enabled=False, user_access_token="u-ready"))
 
             group_msg = {
                 "msg_id": "7400001001",
@@ -173,13 +152,7 @@ class TestStandInCardDelivery(unittest.TestCase):
                     })
                 return _FakeResponse(200, {"code": 230027, "msg": "no read permission"})
 
-            svc = UserOpenApiService(
-                account_id="default",
-                data_dir=Path(tmp),
-                env_config=UserOpenApiEnvConfig(enabled=True, user_access_token="u-1"),
-                transport=UserOpenApiTransport(request_fn=req),
-                sleep_fn=lambda _s: None,
-            )
+            svc = make_openapi_service(tmp, req, env=UserOpenApiEnvConfig(enabled=True, user_access_token="u-1"))
             cfg = load_config({"reply_mode": "direct", "reply_in_topic": False, "stand_in_card": True})
 
             # 1. Trigger inside existing thread -> MUST query thread ROOT's create_time (1700000000), NOT child's (1700005000)
@@ -256,13 +229,7 @@ class TestStandInCardDelivery(unittest.TestCase):
                     return _FakeResponse(200, {"code": 0, "msg": "ok", "data": {"message_id": f"om_card_{len(sent_ops)}"}})
                 return _FakeResponse(200, {"code": 0, "msg": "ok", "data": {}})
 
-            svc = UserOpenApiService(
-                account_id="default",
-                data_dir=Path(tmp),
-                env_config=UserOpenApiEnvConfig(enabled=True, user_access_token="u-1"),
-                transport=UserOpenApiTransport(request_fn=req),
-                sleep_fn=lambda _s: None,
-            )
+            svc = make_openapi_service(tmp, req, env=UserOpenApiEnvConfig(enabled=True, user_access_token="u-1"))
 
             turn = {
                 "turn_id": "trn_1",
@@ -293,19 +260,28 @@ class TestStandInCardDelivery(unittest.TestCase):
             self.assertEqual(r2["via"], "reply")
             self.assertNotEqual(r2["message_id"], "om_card_1")
 
-            # Uncertain error -> MUST NOT fallback to native!
+            # Uncertain error -> MUST NOT fallback to native AND preserves bounded in_flight barrier (P2-2)!
             mode[0] = "uncertain"
             r_unc = deliver_agent_send_as_card(storage=st, service=svc, turn=turn, text="不确定测试")
             self.assertFalse(r_unc["delivered"])
             self.assertTrue(r_unc["uncertain"])
             self.assertFalse(r_unc.get("fallback_native", False))
+            import time as _t
+            now_s = int(_t.time())
+            self.assertTrue(st.card_echo_has_in_flight(turn["chat_id"], now_ts=now_s + 5))
+            self.assertFalse(st.card_echo_has_in_flight(turn["chat_id"], now_ts=now_s + 35))
+            # Echo promotion clears in_flight immediately
+            fp_unc = compute_stand_in_card_fingerprint(text="不确定测试") or ""
+            self.assertIsNotNone(st.card_echo_match_and_promote(turn["chat_id"], "7450000000000005555", fingerprint=fp_unc))
+            self.assertFalse(st.card_echo_has_in_flight(turn["chat_id"], now_ts=now_s + 5))
 
-            # Deterministic error -> safe native fallback
+            # Deterministic error -> safe native fallback & clears in_flight row immediately
             mode[0] = "deterministic"
             r_det = deliver_agent_send_as_card(storage=st, service=svc, turn=turn, text="确定性拒收测试")
             self.assertFalse(r_det["delivered"])
             self.assertFalse(r_det["uncertain"])
             self.assertTrue(r_det["fallback_native"])
+            self.assertFalse(st.card_echo_has_in_flight(turn["chat_id"], now_ts=now_s + 5))
 
             # Orphan progress card cleanup on turn_2 recalls progress card
             mode[0] = "ok"
@@ -355,12 +331,10 @@ class TestStandInCardDelivery(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             st = self._make_storage(tmp)
-            svc_ready = UserOpenApiService(
-                account_id="default",
-                data_dir=Path(tmp),
-                env_config=UserOpenApiEnvConfig(enabled=True, user_access_token="u-1"),
-                transport=UserOpenApiTransport(request_fn=lambda m, u, **kw: _FakeResponse(200, {"code": 0, "data": {}})),
-                sleep_fn=lambda _s: None,
+            svc_ready = make_openapi_service(
+                tmp,
+                lambda m, u, **kw: _FakeResponse(200, {"code": 0, "data": {}}),
+                env=UserOpenApiEnvConfig(enabled=True, user_access_token="u-1"),
             )
 
             # 1. Listener._deny() converges into trigger thread when card_feature_active=True, keeps quote when off
@@ -436,18 +410,14 @@ class TestStandInCardDelivery(unittest.TestCase):
                 lambda cid, u, f, inf: st.card_echo_register(cid, uuid_str=u, fingerprint=f, in_flight=inf),
                 lambda eid, **kw: st.card_echo_complete(eid, **kw),
             )
-            svc = UserOpenApiService(
-                account_id="default",
-                data_dir=Path(tmp),
-                env_config=UserOpenApiEnvConfig(enabled=True, user_access_token="u-1"),
-                transport=UserOpenApiTransport(
-                    request_fn=lambda m, u, **kw: _FakeResponse(
-                        200,
-                        {"code": 0, "data": {"open_id": "ou_self"} if "/user_info" in u else {"message_id": "om_self_1"}},
-                    )
+            svc = make_openapi_service(
+                tmp,
+                lambda m, u, **kw: _FakeResponse(
+                    200,
+                    {"code": 0, "data": {"open_id": "ou_self"} if "/user_info" in u else {"message_id": "om_self_1"}},
                 ),
+                env=UserOpenApiEnvConfig(enabled=True, user_access_token="u-1"),
                 echo_hooks=echo_hooks,
-                sleep_fn=lambda _s: None,
             )
             svc.send({"receive_id_type": "self", "card": {"kind": "markdown", "markdown": "自检完成"}})
             fp_self = compute_stand_in_card_fingerprint(text="自检完成") or ""
@@ -457,59 +427,48 @@ class TestStandInCardDelivery(unittest.TestCase):
             # Second message with same text does NOT match the already-consumed wildcard row
             self.assertIsNone(st.card_echo_match_and_promote("799999", "7450000000000008889", fingerprint=fp_self))
 
+            # P2-2: UserOpenApiService.send() TimeoutError keeps bounded in_flight=True until TTL/echo match
+            svc_timeout = make_openapi_service(
+                Path(tmp) / "to",
+                lambda m, u, **kw: (_ for _ in ()).throw(TimeoutError("send timeout")),
+                env=UserOpenApiEnvConfig(enabled=True, user_access_token="u-1"),
+                echo_hooks=echo_hooks,
+            )
+            with self.assertRaises(UserOpenApiServiceError):
+                svc_timeout.send(
+                    {"receive_id_type": "open_id", "receive_id": "ou_1", "card": {"kind": "markdown", "markdown": "超时屏障"}},
+                    call_context={"numeric_chat_id": "799997"},
+                )
+            import time as _t2
+            now_s2 = int(_t2.time())
+            self.assertTrue(st.card_echo_has_in_flight("799997", now_ts=now_s2 + 5))
+            self.assertFalse(st.card_echo_has_in_flight("799997", now_ts=now_s2 + 35))
+
             # Nit-4: Short manual uuid (<8 chars) only matches exact cid, NOT arbitrary substring
             st.card_echo_register("799998", uuid_str="ab", fingerprint="", in_flight=False)
             self.assertIsNone(st.card_echo_match_and_promote("799998", "7450000000000007771", cid="unrelated_ab_cid"))
             self.assertIsNotNone(st.card_echo_match_and_promote("799998", "7450000000000007772", cid="ab"))
             st.close()
 
-    def test_r2_p1_listener_cleanup_stops_shared_openapi_service_ws(self) -> None:
+    def test_r2_p1_listener_cleanup_stops_shared_openapi_service(self) -> None:
         from larkx.listener import Listener
 
         with tempfile.TemporaryDirectory() as tmp:
-            ws_state = {"connected": False, "closed": False}
-
-            class _FakeSharedWS:
-                def __init__(self, **kw: Any) -> None:
-                    pass
-
-                def start(self) -> None:
-                    ws_state["connected"] = True
-                    ws_state["closed"] = False
-
-                def connected(self) -> bool:
-                    return ws_state["connected"] and not ws_state["closed"]
-
-                def close(self) -> None:
-                    ws_state["connected"] = False
-                    ws_state["closed"] = True
-
-            shared_svc = UserOpenApiService(
-                account_id="default",
-                data_dir=Path(tmp),
-                env_config=UserOpenApiEnvConfig(
-                    enabled=True,
-                    app_id="cli_1",
-                    app_secret="sec_1",
-                    callback_listener_enabled=True,
-                ),
-                ws_client_factory=lambda **kw: _FakeSharedWS(**kw),
-                sleep_fn=lambda _s: None,
+            shared_svc = make_openapi_service(
+                tmp,
+                lambda m, u, **kw: _FakeResponse(200, {"code": 0, "data": {}}),
+                env=UserOpenApiEnvConfig(enabled=True, user_access_token="u-1"),
             )
             shared_svc.start()
-            self.assertTrue(ws_state["connected"])
+            self.assertTrue(shared_svc._started)
 
             listener = Listener(account_id="default", agent=False, openapi_service=shared_svc)
             self.assertFalse(listener._owns_openapi_service)
             asyncio.run(listener._cleanup())
-            # P1-2: Shared service WS MUST be stopped on Listener._cleanup() to prevent zombie WS leak!
-            self.assertFalse(ws_state["connected"])
-            self.assertTrue(ws_state["closed"])
             self.assertFalse(shared_svc._started)
-            # Shared reference kept & cleanly restartable
             self.assertIs(listener.openapi_service, shared_svc)
             shared_svc.start()
-            self.assertTrue(ws_state["connected"])
+            self.assertTrue(shared_svc._started)
             shared_svc.stop()
 
 
