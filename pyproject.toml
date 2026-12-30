@@ -25,6 +25,7 @@ dependencies = [
 
 [project.optional-dependencies]
 mysql = ["PyMySQL==1.1.0"]
+dev = ["pytest>=8", "httpx>=0.27"]
 
 [project.scripts]
 lark = "larkx.cli:main"

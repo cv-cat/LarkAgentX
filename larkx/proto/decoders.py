@@ -44,6 +44,20 @@ def is_self_chat(chat_info: dict) -> bool:
     return chat_info.get('userCount') == 1 or chat_info.get('memberCount') == 1
 
 
+def is_crypto_chat(chat_info: dict) -> bool:
+    """是否为飞书加密群/密聊会话（Chat.isCrypto=36 / supportView=VIEW_CRYPTO(4) / cryptoChatInfo）。"""
+    if not isinstance(chat_info, dict):
+        return False
+    if chat_info.get('isCrypto') or chat_info.get('is_crypto'):
+        return True
+    sv = chat_info.get('supportView')
+    if sv == 'VIEW_CRYPTO' or enum_to_int(sv or 0) == 4:
+        return True
+    if chat_info.get('cryptoChatInfo'):
+        return True
+    return False
+
+
 def resolve_scope(msg_id: str, msg_type: int, chat_type: int, root_id: str, thread_id: str, thread_chat: bool=False) -> tuple:
     """返回 (scope, anchor):anchor 是回复时的 --root,也是 agent 的会话边界。"""
     if chat_type == 1:
@@ -61,12 +75,13 @@ def _lark_all():
     return gateway._lark_all()
 
 
-def extract_rich_text(rich_text_dict):
+def extract_rich_text(rich_text_dict, skip_at: bool = False):
     """把 richText 元素树展开成纯文本摘要。
 
     富文本有两种布局: 老的扁平式(叶子直接挂在 elementIds 下)和树形(DOCS(22) 下挂段落 P、列表 UL/OL/LI、
     引用、代码块等块级元素,文字在叶子里),都按 childIds 递归。块级元素之间补换行,列表项补「- 」或「n. 」,
     代码块取代码内容,链接取地址(自定义文字的链接写成「文字(地址)」),表情写成「[名字]」。解码失败的元素用占位符。
+    skip_at=True 时跳过 AT(5) 元素（用于 OpenAPI om_... 文本消歧，避免 @名字 污染比对）。
     """
     TAG_PLACEHOLDERS = {2: '[图片]', 10: '[表情]', 18: '[视频]', 22: '[文档]'}
     TEXT_TAGS = (1, 7, 8, 9, 17, 23, 24, 25, 44, 45, 46)
@@ -85,7 +100,8 @@ def extract_rich_text(rich_text_dict):
                 if tag in TEXT_TAGS or tag == PARA:
                     text += P.TextProperty.FromString(prop).content
                 elif tag == AT:
-                    text += P.AtProperty.FromString(prop).content or '[@]'
+                    if not skip_at:
+                        text += P.AtProperty.FromString(prop).content or '[@]'
                 elif tag == LINK:
                     # 现在的链接属性是 AnchorProperty;老消息是 LinkProperty(url)。只有自定义文字的链接才输出文字
                     ap = E.AnchorProperty.FromString(prop)
@@ -349,6 +365,117 @@ def message_dict(v: dict, at_me: bool = False, thread_chat: bool = False, chat_i
             'chat_type_name': CHAT_TYPE_NAMES.get(chat_type, str(chat_type)), 'scope': scope, 'anchor': anchor, 'at_me': at_me,
             'root_id': root_id, 'parent_id': v.get('parentId') or '', 'cid': v.get('cid') or '', 'position': v.get('position'),
             'create_time': v.get('createTime'), 'content': summary, 'content_data': data}
+
+
+def extract_text_hint_for_open_id(msg: dict) -> str:
+    """提取用于 OpenAPI om_... 模糊时间窗消歧的纯文本提示（仅针对 TEXT/POST 并显式跳过 @mention，非文本返回空串避免合成摘要误杀）。"""
+    if not isinstance(msg, dict):
+        return ''
+    msg_type = msg.get('msg_type', 0)
+    if msg_type not in (2, 4):
+        return ''
+    data = msg.get('content_data')
+    if isinstance(data, str) and data.strip():
+        try:
+            data = json.loads(data)
+        except Exception:
+            data = None
+    if isinstance(data, dict):
+        if msg_type == 4:
+            rich = data.get('richText')
+            if isinstance(rich, dict):
+                txt = extract_rich_text(rich, skip_at=True)
+                if txt:
+                    return txt
+            if isinstance(data.get('text'), str) and data['text'].strip():
+                return re.sub(r'(?:^|\s)@[^\s@]+', ' ', data['text']).strip()
+        elif msg_type == 2:
+            title = str(data.get('title') or '').strip()
+            rich = data.get('richText')
+            body = extract_rich_text(rich, skip_at=True) if isinstance(rich, dict) else str(data.get('text') or '').strip()
+            combined = ' '.join(p for p in (title, body) if p).strip()
+            if combined:
+                return combined
+    raw = str(msg.get('content') or '')
+    if raw.startswith('[富文本]'):
+        raw = raw[5:].strip()
+    return re.sub(r'(?:^|\s)@[^\s@]+', ' ', raw).strip()
+
+
+def extract_card_echo_text(content_data=None, content_str: str = '') -> str:
+    """四路兼容抽取回显 CARD 消息纯文本（jsonCard / openCardContent / universalCardEntity / richtext+header），用于指纹匹配。"""
+    from ..openapi.harness import extract_stand_in_card_fingerprint_text
+
+    data = content_data
+    if isinstance(data, str) and data.strip():
+        try:
+            data = json.loads(data)
+        except Exception:
+            data = None
+
+    if isinstance(data, dict):
+        # 1. jsonCard (JSON 字符串或 dict)
+        json_card = data.get('jsonCard')
+        if isinstance(json_card, str) and json_card.strip():
+            try:
+                parsed = json.loads(json_card)
+                txt = extract_stand_in_card_fingerprint_text(parsed)
+                if txt:
+                    return txt
+            except Exception:
+                pass
+        elif isinstance(json_card, dict):
+            txt = extract_stand_in_card_fingerprint_text(json_card)
+            if txt:
+                return txt
+
+        # 2. openCardContent / 3. universalCardEntity (UTF-8 JSON bytes 或 str)
+        for key in ('openCardContent', 'universalCardEntity'):
+            raw_val = data.get(key)
+            raw_text = ''
+            if isinstance(raw_val, (bytes, bytearray)):
+                raw_text = bytes(raw_val).decode('utf-8', errors='ignore').strip()
+            elif isinstance(raw_val, str):
+                raw_text = raw_val.strip()
+            if raw_text.startswith('{') or raw_text.startswith('['):
+                try:
+                    parsed = json.loads(raw_text)
+                    txt = extract_stand_in_card_fingerprint_text(parsed)
+                    if txt:
+                        return txt
+                except Exception:
+                    pass
+
+        # 4. richtext + cardHeader + cardDesc
+        parts = []
+        header = data.get('cardHeader')
+        if isinstance(header, dict):
+            title = header.get('title') or header.get('mainTitle') or ''
+            if isinstance(title, str) and title.strip():
+                parts.append(title.strip())
+        if isinstance(data.get('cardDesc'), str) and data['cardDesc'].strip():
+            parts.append(data['cardDesc'].strip())
+        if isinstance(data.get('richtext'), dict):
+            rt = extract_rich_text(data['richtext'])
+            if rt:
+                parts.append(rt)
+        if parts:
+            txt = extract_stand_in_card_fingerprint_text(' '.join(parts))
+            if txt:
+                return txt
+
+    fallback = (content_str or '').strip()
+    if fallback.startswith('[卡片]'):
+        fallback = fallback[4:].strip()
+    if fallback.startswith('{'):
+        try:
+            parsed = json.loads(fallback)
+            txt = extract_stand_in_card_fingerprint_text(parsed)
+            if txt:
+                return txt
+        except Exception:
+            pass
+    return extract_stand_in_card_fingerprint_text(fallback) if fallback else ''
 
 
 def batch_copy_messages(payload: bytes) -> tuple:

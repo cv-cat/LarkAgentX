@@ -1,11 +1,19 @@
 import asyncio
 import time
+import uuid
 from datetime import datetime
 from xml.sax.saxutils import escape, quoteattr
 
 from loguru import logger
 
 from .. import accounts, memory
+from ..openapi.turn_guard import (
+    cleanup_turn_progress_card,
+    is_group_or_topic_chat,
+    resolve_stand_in_card_target,
+    start_turn_progress_card,
+    thread_root_of,
+)
 
 INSTRUCTIONS = '以上是飞书会话里新到的一条消息(XML 里有会话/发送者/内容)。你是这个数字人,完整对话历史你都有。如果对方也是机器人且只是互相客套寒暄,直接结束不要再接话。'
 OUTPUT_RULES = '不需要回复就直接结束,不要解释、不要复述消息。'
@@ -17,6 +25,13 @@ SEND_HELP = ('lark send 的其他用法: -m 按 markdown 发(代码块、列表�
 # 太久以前的消息(重启后排队里剩下的、补收回来的)只入库不回复,免得回复几个小时前的事
 STALE_SECONDS = 600
 REVIEW_KEY = 'memory-review'
+
+CARD_MODE_GUIDE = (
+    '\n## 飞书卡片模式规范\n'
+    '- 话题收敛与无头个人卡片: 直接使用上面的 lark send 命令输出 Markdown 正文，系统会自动编译为无头个人卡片并收敛回复到原消息话题内，不要主动调 lark card send 向群主会话发裸卡。\n'
+    '- 复杂度分流: 简短确认直接写自然段，不要强加标题或表格空壳；复杂回答先给一句话结论，详细排查过程、日志或明细放在 `## 详细过程`（或 `<!-- detail -->`）之后自动折叠，关键结论/提醒/下一步放独立的 `## 结论` / `## 下一步` 小节保持外露。\n'
+    '- 飞书安全排版: 加粗短词时不要把中文标点包进 `**` 内（写 `**结论**：…` 而非 `**结论：**…`）；表格控制在 ≤4 列、≤10 行，更宽或更长数据用列表；不要写外链图片 `![](http://...)`，不要画假按钮；数据图表可用受限 `vega-lite` 代码块（禁止 `url`/`expr`/`signal`/`params`/`transform`/`datasets`）。'
+)
 
 
 def _ts(msg: dict) -> str:
@@ -86,17 +101,37 @@ class SessionWorker:
 
 
 class AgentDispatcher:
-    def __init__(self, backend, reply_fn, cfg: dict=None, account_id: str=None, storage=None):
+    def __init__(self, backend, reply_fn, cfg: dict=None, account_id: str=None, storage=None, client=None, openapi_service=None):
         self.account_id = accounts.normalize(account_id)
         self.cfg = cfg if cfg is not None else accounts.get_settings(self.account_id)
         self.log = logger.bind(account=self.account_id)
         self.backend = backend
         self.reply_fn = reply_fn
         self.storage = storage
+        self.client = client
+        self.openapi_service = openapi_service
         self.workers = {}
         self.memory_seen = {}      # session_key -> 上次附上的记忆内容
         self.denied = None         # 名单外的人触发时的回调(由 Listener 设置)
         self.accepted = None       # 消息交给 agent 时的回调(点 👌)
+
+    def is_card_feature_active(self, msg: dict) -> bool:
+        """双开关 + OpenAPI 就绪 + 非加密群统一门控；任一条件不满足则 100% 走原版路径。"""
+        if not self.cfg.get('stand_in_card') or self.openapi_service is None:
+            return False
+        try:
+            if not self.openapi_service.is_ready():
+                return False
+        except Exception:
+            return False
+        chat_id = str(msg.get('chat_id') or '')
+        if chat_id and self.client is not None and hasattr(self.client, 'is_crypto_chat'):
+            try:
+                if self.client.is_crypto_chat(chat_id):
+                    return False
+            except Exception:
+                return False
+        return True
 
     def session_key_of(self, msg: dict) -> str:
         scope = self.cfg['context_scope']
@@ -169,6 +204,8 @@ class AgentDispatcher:
         key = self.session_key_of(msg)
         chat_id = str(msg['chat_id'])
         root_id = (msg.get('anchor') or '') or None
+        if not root_id and is_group_or_topic_chat(msg) and await asyncio.to_thread(self.is_card_feature_active, msg):
+            root_id = thread_root_of(msg) or None
         n = self._drain_queue(key)
         if cmd == 'clear':
             self.backend.reset_session(key)
@@ -230,10 +267,15 @@ class AgentDispatcher:
             except Exception as e:
                 self.log.debug(f'删除已处理的排队记录失败: {e}')
 
-    def reply_flags(self, msg: dict) -> str:
+    def reply_flags(self, msg: dict, *, thread_required: bool = False, thread_root: str = '') -> str:
         """agent 回复这条消息时 lark send 要带的参数。
         话题里的消息: 默认回到话题(--root),可改成发到外面的主会话。
-        主会话的消息: 默认直接发,可改成引用原消息(--quote)或开话题回复(--root)。"""
+        主会话的消息: 默认直接发,可改成引用原消息(--quote)或开话题回复(--root)。
+        开启替身卡片且就绪时，群聊/话题群强制收敛进原话题(--root)。"""
+        if thread_required:
+            root = thread_root or thread_root_of(msg)
+            if root:
+                return f' --root {root}'
         anchor = msg.get('anchor') or ''
         if anchor:
             return f' --root {anchor}' if self.cfg.get('reply_in_topic', True) else ''
@@ -308,7 +350,7 @@ class AgentDispatcher:
         self.memory_seen[session_key] = block
         return block + '\n\n'
 
-    def build_prompt(self, session_key: str, msg: dict) -> str:
+    def build_prompt(self, session_key: str, msg: dict, *, card_mode_active: bool = False, thread_required: bool = False, thread_root: str = '') -> str:
         acct = self._account_flag()
         if msg.get('_review') is not None:
             return (memory.prompt_block(self.account_id) + '\n\n' + memory.REVIEW_PROMPT.format(acct=acct) + '\n\n<chats>\n'
@@ -320,15 +362,97 @@ class AgentDispatcher:
         else:
             body = build_xml_message(msg)
             lead = self.cfg.get('system_prompt') or INSTRUCTIONS
-        reply_cmd = f'lark send {chat_id} "<回复内容>"' + self.reply_flags(msg) + acct
+        reply_cmd = f'lark send {chat_id} "<回复内容>"' + self.reply_flags(msg, thread_required=thread_required, thread_root=thread_root) + acct
         rules = f'要回复就执行: {reply_cmd}\n' + OUTPUT_RULES + '\n' + SEND_HELP
+        if card_mode_active:
+            rules = rules + CARD_MODE_GUIDE
         return self._memory_prefix(session_key) + body + '\n\n' + lead + '\n' + rules
 
     async def handle_message(self, session_key: str, msg: dict):
-        prompt = self.build_prompt(session_key, msg)
+        turn_id = ''
+        extra_env = None
+        card_mode_active = False
+        thread_required = False
+        thread_root = ''
+
+        if (
+            self.cfg.get('stand_in_card')
+            and self.openapi_service is not None
+            and msg.get('_review') is None
+            and msg.get('_task') is None
+            and msg.get('chat_id')
+        ):
+            resolved = await asyncio.to_thread(
+                resolve_stand_in_card_target,
+                client=self.client,
+                storage=self.storage,
+                service=self.openapi_service,
+                msg=msg,
+                cfg=self.cfg,
+            )
+            if resolved.get('card_feature_active'):
+                card_mode_active = bool(resolved.get('card_mode_active'))
+                thread_required = bool(resolved.get('thread_required'))
+                thread_root = str(resolved.get('thread_root_id') or '')
+                turn_id = f'trn_{uuid.uuid4().hex[:20]}'
+                turn_record = {
+                    'turn_id': turn_id,
+                    'chat_id': str(msg.get('chat_id') or ''),
+                    'trigger_msg_id': str(msg.get('msg_id') or ''),
+                    'thread_root_id': thread_root,
+                    'open_chat_id': str(resolved.get('open_chat_id') or ''),
+                    'target_kind': str(resolved.get('target_kind') or 'fallback'),
+                    'target_om_id': str(resolved.get('target_om_id') or ''),
+                    'target_thread_id': str(resolved.get('target_thread_id') or ''),
+                    'reply_in_thread': bool(resolved.get('reply_in_thread')),
+                    'card_mode_active': card_mode_active,
+                    'thread_required': thread_required,
+                    'raw_footer': (self.cfg.get('reply_signature') or '').strip(),
+                }
+                if self.storage is not None:
+                    self.storage.turn_create(turn_record)
+                if self.cfg.get('stand_in_card_live_progress') and card_mode_active and self.storage is not None:
+                    await asyncio.to_thread(
+                        start_turn_progress_card,
+                        storage=self.storage,
+                        service=self.openapi_service,
+                        turn=turn_record,
+                    )
+                extra_env = {
+                    'LARKX_TURN_ID': turn_id,
+                    'LARKX_TRIGGER_MSG_ID': str(msg.get('msg_id') or ''),
+                    'LARKX_OPEN_CHAT_ID': str(resolved.get('open_chat_id') or ''),
+                }
+                if thread_required:
+                    extra_env['LARKX_THREAD_REQUIRED'] = '1'
+                    extra_env['LARKX_THREAD_ROOT'] = thread_root
+
+        prompt = self.build_prompt(
+            session_key,
+            msg,
+            card_mode_active=card_mode_active,
+            thread_required=thread_required,
+            thread_root=thread_root,
+        )
         try:
-            out = await self.backend.run(session_key, prompt, chat_id=str(msg.get('chat_id') or ''), anchor=(msg.get('anchor') or ''))
+            out = await self.backend.run(
+                session_key,
+                prompt,
+                chat_id=str(msg.get('chat_id') or ''),
+                anchor=(msg.get('anchor') or ''),
+                extra_env=extra_env,
+            )
         finally:
+            if turn_id:
+                try:
+                    await asyncio.to_thread(cleanup_turn_progress_card, self.storage, self.openapi_service, turn_id)
+                except Exception:
+                    pass
+                if self.storage is not None:
+                    try:
+                        self.storage.turn_close(turn_id)
+                    except Exception:
+                        pass
             # 第一轮没跑成功时会话还没建立(下次会换一个新会话),记忆下次要重新附上
             if not self.backend.session_started(session_key):
                 self.memory_seen.pop(session_key, None)

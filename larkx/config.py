@@ -30,6 +30,8 @@ DEFAULTS = {
     "deny_reply": "",
     "memory_enabled": False,
     "memory_review_at": "00:00",
+    "stand_in_card": False,
+    "stand_in_card_live_progress": False,
     "triggers": {
         "prefix": "",
         "chat_types": [],
@@ -46,7 +48,8 @@ DEFAULTS = {
 
 # 可以按账号覆盖(web 里设置)的配置项
 SETTING_KEYS = ("agent_backend", "agent_model", "workdir", "agent_timeout", "system_prompt", "context_scope", "mark_read", "reply_in_topic",
-                "reply_mode", "reply_signature", "ack_reaction", "deny_reply", "memory_enabled", "memory_review_at", "triggers")
+                "reply_mode", "reply_signature", "ack_reaction", "deny_reply", "memory_enabled", "memory_review_at",
+                "stand_in_card", "stand_in_card_live_progress", "triggers")
 
 TRIGGER_ENV = {
     "prefix": "LARKX_TRIGGER_PREFIX",
@@ -92,7 +95,7 @@ def load_config(overrides: dict = None) -> dict:
         v = os.environ.get("LARKX_" + key.upper())
         if v:
             cfg[key] = v
-    for flag in ("mark_read", "reply_in_topic", "ack_reaction", "memory_enabled"):
+    for flag in ("mark_read", "reply_in_topic", "ack_reaction", "memory_enabled", "stand_in_card", "stand_in_card_live_progress"):
         if isinstance(cfg.get(flag), str):
             cfg[flag] = _as_bool(cfg[flag])
     triggers = dict(DEFAULTS["triggers"])

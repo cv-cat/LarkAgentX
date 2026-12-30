@@ -57,7 +57,7 @@ def _kill_tree(proc):
 class AgentBackend:
     name = 'base'
 
-    async def run(self, session_key: str, prompt: str, chat_id: str='', anchor: str='') -> str:
+    async def run(self, session_key: str, prompt: str, chat_id: str='', anchor: str='', extra_env: dict=None) -> str:
         raise NotImplementedError
 
     def reset_session(self, session_key: str):
@@ -137,7 +137,7 @@ class CliBackend(AgentBackend):
         """返回 (给日志用的文本, 需要持久化的 agent session id;拿不到则为空)"""
         raise NotImplementedError
 
-    async def run(self, session_key: str, prompt: str, chat_id: str='', anchor: str='') -> str:
+    async def run(self, session_key: str, prompt: str, chat_id: str='', anchor: str='', extra_env: dict=None) -> str:
         skey = self._key(session_key)
         sess = self._session(skey, chat_id, anchor)
         exe = shutil.which(self.binary)
@@ -154,6 +154,8 @@ class CliBackend(AgentBackend):
         # 告诉 agent 里调用的 lark 命令:这是 agent 发的(加署名、标记),在哪个会话里(定时任务记到这个会话)
         env = {**os.environ, 'PATH': _agent_path(), 'LARKX_AGENT': '1', 'LARKX_ACCOUNT': self.account_id,
                'LARKX_CHAT_ID': chat_id or '', 'LARKX_ANCHOR': anchor or ''}
+        if extra_env:
+            env.update({str(k): str(v) for k, v in extra_env.items() if v is not None})
         try:
             proc = await asyncio.create_subprocess_exec(
                 *args,
@@ -326,7 +328,7 @@ class AgyBackend(CliBackend):
 class NullBackend(AgentBackend):
     name = 'none'
 
-    async def run(self, session_key: str, prompt: str, chat_id: str='', anchor: str='') -> str:
+    async def run(self, session_key: str, prompt: str, chat_id: str='', anchor: str='', extra_env: dict=None) -> str:
         return ''
 
 

@@ -17,6 +17,9 @@ from .agent.dispatcher import is_stale
 from .auth import AuthExpired, LarkAuth
 from .client import LarkClient
 from .locks import FileLock
+from .openapi.harness import compute_stand_in_card_fingerprint
+from .openapi.turn_guard import create_account_openapi_service, is_group_or_topic_chat, thread_root_of
+from .proto import decoders
 from .storage import Storage
 
 
@@ -48,7 +51,7 @@ class Listener:
     ERROR_WAIT = 10     # 异常断开后多久重连
     SELF_ECHO_WAIT = 3  # 和自己的会话: 等 lark send 把自己发的消息落库,再判断回显是不是用户亲手发的
 
-    def __init__(self, account_id: str=None, agent: bool=True, cfg: dict=None):
+    def __init__(self, account_id: str=None, agent: bool=True, cfg: dict=None, openapi_service=None):
         self.account_id = accounts.normalize(account_id)
         self.agent = agent
         self.cfg = cfg if cfg is not None else accounts.get_settings(self.account_id)
@@ -58,6 +61,8 @@ class Listener:
         self.client = None
         self.dispatcher = None
         self.storage = None
+        self.openapi_service = openapi_service
+        self._owns_openapi_service = openapi_service is None
         self.task = None
         self.locks = []
         self._background = None      # 定时任务、每日回顾、补收(跑在 client.loop 上)
@@ -80,6 +85,8 @@ class Listener:
         self.cfg.update(new)
         if self.dispatcher and new.get('agent_backend') != old_backend:
             self.dispatcher.backend = get_backend(storage=self.storage, cfg=self.cfg, account_id=self.account_id)
+        if self.openapi_service is not None:
+            self.openapi_service.sync_callback_listener()
         self.log.info('设置已热更新' + (f',agent 后端 {old_backend} -> {new.get("agent_backend")}' if new.get('agent_backend') != old_backend else ''))
 
     async def run(self, auth: LarkAuth=None):
@@ -112,6 +119,13 @@ class Listener:
                 await asyncio.wait_for(asyncio.wrap_future(fut), timeout=5)
             except Exception as e:
                 self.log.debug(f'关闭 agent 队列失败: {e}')
+        if self.openapi_service is not None:
+            try:
+                self.openapi_service.stop()
+            except Exception as e:
+                self.log.debug(f'关闭用户态 OpenAPI 服务失败: {e}')
+            if self._owns_openapi_service:
+                self.openapi_service = None
         if self.client:
             self.client.close()
         if self.storage:
@@ -148,6 +162,10 @@ class Listener:
                 raise ListenerError('这个飞书账号已在本机其他地方运行（另一个数据目录或演示服务），同时运行会重复回复。请先停止另一处。')
             self.locks.append(user_lock)
         cfg = self.cfg
+        if self.openapi_service is None:
+            self.openapi_service = create_account_openapi_service(self.account_id)
+            self._owns_openapi_service = True
+        await asyncio.to_thread(self.openapi_service.start)
         if self.agent:
             backend = get_backend(storage=st, cfg=cfg, account_id=self.account_id)
 
@@ -157,7 +175,15 @@ class Listener:
                 if msg_id:
                     st.save_sent(msg_id, chat_id, text, auth.user_id, root_id=root_id)
                 return msg_id
-            self.dispatcher = AgentDispatcher(backend, reply_fn, cfg=cfg, account_id=self.account_id, storage=st)
+            self.dispatcher = AgentDispatcher(
+                backend,
+                reply_fn,
+                cfg=cfg,
+                account_id=self.account_id,
+                storage=st,
+                client=client,
+                openapi_service=self.openapi_service,
+            )
             self.dispatcher.denied = lambda msg: self._deny(msg, reply_fn)
             self.dispatcher.accepted = self._ack
         log = self.log
@@ -182,7 +208,31 @@ class Listener:
                     st.update_chat_name(chat_id, sender_name, chat_type)
             chat_name = name_cache.get(chat_id) or ''
             typed_in_self_chat = False
-            if is_own and chat_type == 1 and self.dispatcher and (cfg.get('triggers') or {}).get('self_chat_enabled'):
+            card_echo_hit = False
+            is_card_msg = msg.get('msg_type') == 14 or msg.get('msg_type_name') in ('CARD', 'CARD_LEGACY')
+            openapi_active = bool(
+                cfg.get('stand_in_card')
+                or (self.openapi_service is not None and self.openapi_service.is_ready())
+            )
+            if is_own and openapi_active and (is_card_msg or msg.get('cid')):
+                # 等待发送中屏障（最多 3s），防快速 WS 回显抢跑
+                for _ in range(30):
+                    if not st.card_echo_has_in_flight(chat_id):
+                        break
+                    await asyncio.sleep(0.1)
+                card_fp = ''
+                if is_card_msg:
+                    echo_text = decoders.extract_card_echo_text(msg.get('content_data'), msg.get('content') or '')
+                    card_fp = compute_stand_in_card_fingerprint(text=echo_text) or ''
+                matched = st.card_echo_match_and_promote(
+                    chat_id,
+                    msg.get('msg_id') or '',
+                    cid=msg.get('cid') or '',
+                    fingerprint=card_fp,
+                )
+                if matched:
+                    card_echo_hit = True
+            if is_own and not card_echo_hit and chat_type == 1 and self.dispatcher and (cfg.get('triggers') or {}).get('self_chat_enabled'):
                 if await asyncio.to_thread(client.is_self_chat, chat_id):
                     # agent 的回复(lark send)和网页发的消息都按服务端 id 先落库;等落完,库里没有的才是用户亲手发的。
                     # 这一步挡的是死循环: agent 在这个会话里回复,回显回来不能再交给 agent
@@ -202,7 +252,7 @@ class Listener:
                 stale = catchup and is_stale(msg)
                 if cfg.get('mark_read') and not is_own and msg.get('position') and not stale:
                     await asyncio.to_thread(client.mark_read, chat_id, msg['position'], [msg['msg_id']])
-                if self.dispatcher and not stale:
+                if self.dispatcher and not stale and not card_echo_hit:
                     await self.dispatcher.submit(msg, chat_name=chat_name, sender_name=sender_name, my_user_id=auth.user_id, self_chat=typed_in_self_chat)
             return saved
 
@@ -344,6 +394,8 @@ class Listener:
         if not text or self.storage.last_out_content(chat_id) == text:
             return
         anchor = msg.get('anchor') or ''
+        if not anchor and is_group_or_topic_chat(msg) and self.dispatcher and await asyncio.to_thread(self.dispatcher.is_card_feature_active, msg):
+            anchor = thread_root_of(msg)
         await reply_fn(chat_id, text, anchor or None, None if anchor else msg.get('msg_id'))
 
     def _ack(self, msg: dict):
