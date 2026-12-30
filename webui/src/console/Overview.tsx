@@ -6,7 +6,7 @@ import { useConsole } from '../store'
 import { AccountAvatar, Avatar, Button, Card, Dialog, Empty, StateBadge, Tag, attempt, cn, fmtTime, isActive, toast, typeLabel, usePoll } from '../ui'
 import { LoginPanel } from './Login'
 
-const BACKEND_LABEL: Record<string, string> = { claude: 'Claude Code', codex: 'Codex', none: '未接入 Agent' }
+const BACKEND_LABEL: Record<string, string> = { claude: 'Claude Code', codex: 'Codex', agy: 'Antigravity CLI', none: '未接入 Agent' }
 
 /**
  * 近 7 天收发： 分组柱形。规范来自 dataviz: 柱宽封顶 24px、顶部 4px 圆角、相邻柱留 2px 缝、

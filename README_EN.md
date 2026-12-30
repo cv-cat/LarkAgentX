@@ -16,7 +16,7 @@
 
 </div>
 
-LarkAgentX connects your own Feishu account to a coding agent on your machine. After a QR-code login, incoming messages go to your local Claude Code or Codex, and replies are sent from your account. No Feishu bot to set up. Feishu and Lark are both supported.
+LarkAgentX connects your own Feishu account to a coding agent on your machine. After a QR-code login, incoming messages go to your local Claude Code, Codex, or Antigravity CLI (`agy`), and replies are sent from your account. No Feishu bot to set up. Feishu and Lark are both supported.
 
 > The Feishu protocol comes from [OpenFeiShuApis](https://github.com/cv-cat/OpenFeiShuApis).
 
@@ -41,7 +41,7 @@ pip install -e .
 lark web            # open http://127.0.0.1:8765 and add an account by QR code
 ```
 
-Claude Code or Codex must be installed on the same machine. Scan with the scanner inside the Feishu app.
+Claude Code, Codex, or Antigravity CLI (`agy`) must be installed on the same machine. Scan with the scanner inside the Feishu app.
 
 ## Web console
 
@@ -55,7 +55,7 @@ Accounts, chat history, reply modes, the agent and trigger rules are all managed
 <img src="static/resource/mascot/laptop.webp" alt="The mascot typing on a laptop" width="150" align="right">
 
 - **No bot.** Messages go in and out through your own Feishu account.
-- **Your local agent.** Claude Code or Codex, with a separate context for every chat.
+- **Your local agent.** Claude Code, Codex, or Antigravity CLI (`agy`), with a separate context for every chat.
 - **Multiple accounts.** Feishu and Lark accounts can run side by side; an account only ever runs in one place.
 - **Local data.** Logins and messages stay in `~/.larkx/`.
 
